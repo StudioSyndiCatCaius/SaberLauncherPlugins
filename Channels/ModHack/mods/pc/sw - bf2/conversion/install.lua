@@ -1,0 +1,1 @@
+local moddb_link="https://www.moddb.com/mods/star-wars-battlefront-conversion-pack/downloads/star-wars-battlefront-conversion-pack-v20"

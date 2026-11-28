@@ -60,7 +60,9 @@ local platform = nil -- sidebar filter (nil = all)
 local query = ""
 local game_page = nil
 local mod_page = nil
-local copy_page = nil -- { mod, target, name, size }
+local pick = nil      -- the "Install to Game..." popup: { mod, targets, step = game | how | name, target, name, size }
+local art_cache = {}  -- library game root -> its card art path (false = none)
+local want_focus = nil -- widget id to focus after this frame (page changes)
 local job = nil       -- the running install / remove: { mod, co, phase, frac, title }
 
 local has_library = Library_Games ~= nil
@@ -159,6 +161,7 @@ end
 
 local function refresh_library()
 	library = has_library and (Library_Games() or {}) or {}
+	art_cache = {}
 end
 
 local function matches(g, e)
@@ -949,34 +952,27 @@ local function busy()
 	return false
 end
 
--- The copy page: name a clone of e, then install on the clone.
-local function open_clone(m, e)
-	local plan = copy_plan(e, e.title .. " - " .. m.name)
-	copy_page = { mod = m, target = e, name = plan and plan.name or e.title, size = plan and plan_size(plan) }
+
+-- "Install to Game...": a popup in steps (drawn by draw_picker):
+--   game: the library games the mod fits, as cards    how: install directly or clone & install
+--   name: the clone's name
+local function picker_how(e)
+	pick.target, pick.step = e, "how"
+	local plan = copy_plan(e, e.title .. " - " .. pick.mod.name)
+	pick.name = plan and plan.name or e.title
+	pick.size = plan and plan_size(plan)
+	want_focus = "pick_clone"
 end
 
--- "Install to Game...": the library games the mod fits, plus cloning one first.
-local function target_menu(m, targets)
-	local items = {}
-	for _, e in ipairs(targets) do
-		items[#items + 1] = { name = e.title, description = e.rom or e.root, Do = function()
-			if not busy() then start_job(m, install_job, e, nil) end
-		end }
-	end
-	local clone_text = "Copies the game under a new name and installs there; the original stays as it is"
-	if #targets == 1 then
-		items[#items + 1] = { name = "Clone " .. targets[1].title .. " first...", description = clone_text,
-			Do = function() open_clone(m, targets[1]) end }
-	else
-		items[#items + 1] = { name = "Clone a game first...", description = clone_text, Do = function()
-			local list = {}
-			for _, e in ipairs(targets) do
-				list[#list + 1] = { name = e.title, description = e.rom or e.root, Do = function() open_clone(m, e) end }
-			end
-			Dialog_Menu("Clone which game?", list)
-		end }
-	end
-	Dialog_Menu("Install " .. m.name .. " to which game?", items)
+local function open_picker(m, targets)
+	pick = { mod = m, targets = targets, step = "game" }
+	Gui_Open("pick")
+	if #targets == 1 then picker_how(targets[1]) end
+end
+
+local function close_picker()
+	Gui_Close("pick")
+	pick = nil
 end
 
 local function install(m)
@@ -996,7 +992,7 @@ local function install(m)
 		Dialog_Info(m.name .. " is a hard mod: it changes the game itself, so " .. m.game.name ..
 			" has to be in your library (GAMES tab) first. Install it from its disc or drive, then come back.", { "OK" })
 	else
-		target_menu(m, targets)
+		open_picker(m, targets)
 	end
 end
 
@@ -1033,20 +1029,134 @@ local function remove(m)
 	end
 end
 
--- ---------------------------------------------------------------------------
--- pages
-
-local function draw_notice()
-	if notice and Time() < notice["until"] then UI_Text(notice.text, "accent") end
+local function open_game(g)
+	game_page, mod_page = g, nil
+	want_focus = "mods_" .. g.key
 end
 
-local function draw_job()
-	if not job then return end
-	UI_Progress(job.frac or -1, job.mod.name .. ": " .. (job.phase or ""))
+local function open_mod(m)
+	mod_page = m
+	want_focus = "act_main"
+end
+
+local function go_back()
+	if pick then return close_picker() end
+	if mod_page then
+		mod_page = nil
+		want_focus = game_page and ("mods_" .. game_page.key) or (tab == 3 and "installed" or "games")
+	elseif game_page then
+		game_page = nil
+		want_focus = "games"
+	else
+		Channel_Close()
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- drawing helpers (Saber Gui: src/saber/GUI.md in Saber's repo)
+
+local ON_ACCENT = { 16, 18, 24, 255 }
+
+-- A library game's own card art: its side cover (loose ROM) or _Saber/box.*; cached per game.
+local function lib_art(e)
+	local key = e.root or e.rom or ""
+	if art_cache[key] == nil then
+		local exts, cands = { "png", "jpg", "jpeg", "webp" }, {}
+		if e.saber and e.saber ~= "" then for _, x in ipairs(exts) do cands[#cands + 1] = e.saber .. "/box." .. x end end
+		if e.rom and e.rom ~= "" then
+			local base = e.rom:gsub("%.[%w]+$", "")
+			for _, x in ipairs(exts) do cands[#cands + 1] = base .. "." .. x end
+		end
+		art_cache[key] = false
+		for _, c in ipairs(cands) do if Exists(c) then art_cache[key] = c break end end
+	end
+	return art_cache[key] or nil
+end
+
+-- A picture (file or URL) or, while it loads / when there's none, the title's initials.
+local function art(r, path, title, fit, radius)
+	radius = radius or 10
+	if path and Gui_Image(r, path, { fit = fit or "cover", radius = radius }) then return true end
+	Draw_Rect(r.x, r.y, r.w, r.h, Gui_Mix("panel", "accent", 0.22), radius)
+	local s = ""
+	for w in tostring(title or ""):gmatch("%w+") do
+		s = s .. w:sub(1, 1):upper()
+		if #s >= 2 then break end
+	end
+	local size = math.floor(math.min(r.h * 0.4, 72))
+	Draw_Text(s, r.x + r.w / 2, r.y + (r.h - size) / 2, size, Gui_Alpha("text", 170), "center")
+	return false
+end
+
+local function chip_w(text) return Text_Width(text, 14) + 22 end
+
+-- A pill label at x, y (26 px high); solid = filled with the colour. -> its width
+local function chip(x, y, text, color, solid)
+	local w = chip_w(text)
+	if solid then
+		Draw_Rect(x, y, w, 26, color, 13)
+		Draw_Text(text, x + w / 2, y + 6, 14, ON_ACCENT, "center")
+	else
+		Draw_Rect(x, y, w, 26, Gui_Alpha(color, 36), 13)
+		Draw_Outline(x, y, w, 26, Gui_Alpha(color, 150), 1.5, 13)
+		Draw_Text(text, x + w / 2, y + 6, 14, color, "center")
+	end
+	return w
+end
+
+-- chips(r, { {text, color, solid}, ... }) left to right (nil entries skipped)
+local function chips(r, list)
+	local x = r.x
+	for i = 1, 8 do
+		local c = list[i]
+		if c then x = x + chip(x, r.y, c[1], c[2], c[3]) + 8 end
+	end
+end
+
+-- Wrapped paragraphs ("\n" separated) down a Gui_Column.
+local function paragraphs(col, text, size, color, w)
+	local lh = math.floor(size * 1.4)
+	for p in (text .. "\n"):gmatch("(.-)\n") do
+		if p:match("%S") then
+			local n = math.max(1, #(Text_Wrap(p, size, w) or {}))
+			Gui_Label(col:next(n * lh), p, { size = size, color = color, wrap = true })
+		else
+			col:skip(math.floor(size * 0.5))
+		end
+	end
+end
+
+-- A card of label / value lines.
+local function facts(r, rows)
+	r = { x = r.x, y = r.y, w = r.w, h = math.min(r.h, 28 + 34 * #rows) }
+	Gui_Panel(r, { color = Gui_Alpha("panel", 200) })
+	local x, y, w = r.x + 22, r.y + 16, r.w - 44
+	for _, row in ipairs(rows) do
+		if y + 30 > r.y + r.h then break end
+		Draw_Text(row[1]:upper(), x, y + 4, 13, "muted")
+		Draw_Text_Fit(row[2], x + 140, y, w - 140, 18, "text")
+		y = y + 34
+	end
+end
+
+-- {label, value} rows, leaving out those with no value (the list may hold nils).
+local function fact_rows(list, n)
+	local out = {}
+	for i = 1, n do
+		local row = list[i]
+		if row and row[2] and row[2] ~= "" then out[#out + 1] = row end
+	end
+	return out
+end
+
+-- Full-screen ambience from the page's art.
+local function backdrop(path, w, h)
+	if path then Draw_Image(path, 0, 0, w, h, { fit = "cover", alpha = 0.2 }) end
+	Draw_Gradient(0, 0, w, h, { 0, 0, 0, 80 }, { 0, 0, 0, 190 })
 end
 
 local function mod_bits(m)
-	local bits = { m.type == "hard" and "HARD MOD" or "SOFT MOD" }
+	local bits = {}
 	if m.author ~= "" then bits[#bits + 1] = "by " .. m.author end
 	if m.version ~= "" then bits[#bits + 1] = "v" .. m.version end
 	local size = m.dl_size or (not m.url and m.size) or nil
@@ -1054,94 +1164,107 @@ local function mod_bits(m)
 	return table.concat(bits, "  ·  ")
 end
 
-local function copy_view()
-	local c = copy_page
-	UI_Title("Copy " .. c.target.title, "before installing " .. c.mod.name)
-	UI_Text("The copy is a separate game in GAMES with its own saves. " .. c.mod.name ..
-		" is installed on the copy; your original stays as it is.", "text")
-	local text, _, submitted = UI_SearchBar("copy_name", c.name, "Name of the copy")
-	c.name = text
-	local plan, err = copy_plan(c.target, c.name)
-	if plan and Exists(plan.dest) then plan, err = nil, "\"" .. plan.name .. "\" already exists. Pick another name." end
-	if err then UI_Text(err, "warn") end
-	if c.size and human_size(c.size) then UI_Text("The copy takes " .. human_size(c.size) .. ".", "muted") end
-	if UI_Button("copy_go", "Copy and install") or (submitted and plan) then
-		if plan and not busy() then
-			start_job(c.mod, install_job, c.target, plan)
-			copy_page = nil
-		end
-	end
-	if UI_Button("copy_cancel", "Cancel") then copy_page = nil end
-	UI_Hints({ { "A", "Select" }, { "B", "Back" } })
-	if UI_Back() then copy_page = nil end
-end
-
-local function mod_view()
-	local m = mod_page
-	UI_Title(m.name, m.game.name .. "  ·  " .. mod_bits(m))
-	if m.art then UI_Image(m.art, { height = 280, cover = false }) end
-	draw_notice()
+-- The status chip of a mod: {text, color, solid} or nil.
+local function status_chip(m)
 	local st = status(m)
-	if st == "busy" then
-		draw_job()
-	elseif st == "local" then
-		UI_Text("A mod with this folder name is already in Saber's mods folder (not installed by ModHack), so ModHack leaves it alone.", "muted")
-	else
-		if st == "available" then
-			if UI_Button("install", m.type == "hard" and "Install to Game..." or "Install") then install(m) end
-		elseif st == "update" then
-			if UI_Button("install", m.type == "hard" and "Update..." or "Update") then install(m) end
-		else
-			if UI_Button("install", m.type == "hard" and "Reinstall..." or "Reinstall") then install(m) end
-		end
-		if st == "installed" or st == "update" then
-			if UI_Button("remove", "Remove") then remove(m) end
-		end
-	end
-	if m.homepage and m.homepage ~= "" then
-		if UI_Button("web", "Open web page") then Open_Url(m.homepage) end
-	end
-	if m.description ~= "" then UI_Text(m.description, "text") end
-	local r = registry[m.key]
-	if r and m.type == "hard" and r.title ~= "" then
-		UI_Text("Installed on " .. (r.copy == "1" and "the copy " or "") .. "\"" .. r.title .. "\".", "accent")
-	end
-	if m.type == "soft" then
-		UI_Text("Soft mod: kept in Saber's mods folder, apart from the game, and loaded when the game starts. " ..
-			"Turn it on or off from the game's Mods menu (X on its card > Mods).", "muted")
-	else
-		UI_Text("Hard mod: changes the game's own files. Install it to a game in your library, or clone the game first " ..
-			"to keep the original as it is.", "muted")
-	end
-	if m.url then UI_Text("Downloads from " .. (m.url:match("^https?://([^/]+)") or m.url), "muted") end
-	UI_Hints({ { "A", "Select" }, { "B", "Back" } })
-	if UI_Back() then mod_page = nil end
+	if st == "installed" then return { "INSTALLED", "accent", true } end
+	if st == "update" then return { "UPDATE", "warn", true } end
+	if st == "local" then return { "ON THIS PC", "muted" } end
+	if st == "busy" then return { "WORKING...", "accent" } end
+	return nil
 end
 
-local function game_view()
-	local g = game_page
-	UI_Title(g.name, platform_name(g.platform) .. "  ·  " .. #g.mods .. (#g.mods == 1 and " mod" or " mods"))
-	draw_notice()
-	draw_job()
-	local mine = owned(g)
-	if #mine > 0 then
-		local names = {}
-		for _, e in ipairs(mine) do names[#names + 1] = e.title end
-		UI_Text("In your library: " .. table.concat(names, ", "), "accent")
-	else
-		UI_Text("Not in your library. Soft mods can be installed now and load when you play the game; hard mods need it in GAMES.", "muted")
+local function type_chip(m)
+	if m.type == "hard" then return { "HARD MOD", "warn" } end
+	return { "SOFT MOD", "accent" }
+end
+
+local function accent_button(id, r, label, o)
+	o = o or {}
+	o.size = o.size or 21
+	o.color, o.color_hi = Gui_Mix("panel", "accent", 0.45), Gui_Mix("panel", "accent", 0.8)
+	return Gui_Button(id, r, label, o)
+end
+
+-- A big two-line choice (the picker's install / clone buttons).
+local function choice(id, r, title, text, tag)
+	return Gui_Button(id, r, nil, { draw = function(rr, s)
+		local on = s.focused or s.hovered
+		Draw_Rect(rr.x, rr.y, rr.w, rr.h, on and Gui_Mix("panel", "accent", 0.32) or Gui_Alpha("panel", 235), 14)
+		Draw_Rect(rr.x + 10, rr.y + 18, 5, rr.h - 36, on and "accent" or Gui_Alpha("text", 45), 3)
+		Draw_Text(title, rr.x + 34, rr.y + 20, 25, "text")
+		if tag then chip(rr.x + 34 + Text_Width(title, 25) + 14, rr.y + 21, tag, "accent", true) end
+		local y = rr.y + 62
+		for i, l in ipairs(Text_Wrap(text, 16, rr.w - 60) or {}) do
+			if i > 3 then break end
+			Draw_Text(l, rr.x + 34, y, 16, "muted")
+			y = y + 23
+		end
+		if s.focused then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2.5, 14) end
+	end })
+end
+
+-- A wide row of the game page's mod list.
+local function mod_row(m, r, st)
+	local active = st.selected and st.focused
+	local fill = active and Gui_Mix("panel", "accent", 0.3) or (st.hovered and Gui_Mix("panel", "text", 0.08) or Gui_Alpha("panel", 205))
+	Draw_Rect(r.x, r.y, r.w, r.h, fill, 12)
+	local th = { x = r.x + 10, y = r.y + 10, w = math.floor((r.h - 20) * 16 / 9), h = r.h - 20 }
+	art(th, m.art or m.game.art, m.name, "cover", 8)
+	-- chips on the right
+	local list = { type_chip(m), status_chip(m) }
+	local cw = 0
+	for i = 1, 2 do if list[i] then cw = cw + chip_w(list[i][1]) + 8 end end
+	local cx = r.x + r.w - 16 - cw + 8
+	for i = 1, 2 do
+		local c = list[i]
+		if c then cx = cx + chip(cx, r.y + 16, c[1], c[2], c[3]) + 8 end
 	end
-	if g.description ~= "" then UI_Text(g.description, "text") end
-	local picked = UI_Grid("mods_" .. g.key, #g.mods, { cols = 3, aspect = 0.5625, cover = true }, function(i)
-		local m = g.mods[i]
-		local t = { title = m.name, image = m.art, badge = badge(m) }
-		t.sub = (m.type == "hard" and "Hard" or "Soft") .. (m.author ~= "" and ("  ·  " .. m.author) or "")
-		if job and job.mod == m then t.progress = job.frac and job.frac >= 0 and job.frac or nil end
-		return t
-	end)
-	if picked then mod_page = g.mods[picked] end
-	UI_Hints({ { "A", "Open" }, { "B", "Back" } })
-	if UI_Back() then game_page = nil end
+	local tx = th.x + th.w + 18
+	Draw_Text_Fit(m.name, tx, r.y + 16, r.x + r.w - tx - cw - 24, 21, "text")
+	local sub = mod_bits(m)
+	if sub == "" then sub = m.type == "hard" and "Changes the game's files" or "Loads on top of the game" end
+	Draw_Text_Fit(sub, tx, r.y + 46, r.x + r.w - tx - 16, 15, "muted")
+	if job and job.mod == m then
+		Gui_Progress({ x = tx, y = r.y + r.h - 24, w = r.x + r.w - tx - 16, h = 10 }, job.frac or -1)
+	end
+	if active then Draw_Outline(r.x, r.y, r.w, r.h, "accent", 2.5, 12) end
+end
+
+-- An empty-state card with an optional button. -> pressed
+local function empty_card(r, title, text, button)
+	local c = Gui_Center(r, math.min(r.w - 40, 620), button and 220 or 150)
+	Gui_Panel(c)
+	local col = Gui_Column(Gui_Inset(c, 28, 24), 10)
+	Gui_Label(col:next(32), title, { size = 26, align = "center" })
+	Gui_Label(col:next(48), text, { size = 16, color = "muted", align = "center", wrap = true })
+	if button then return Gui_Button("empty_btn", Gui_Center(col:rest(), 320, 52), button) end
+	return false
+end
+
+-- tile cell height for 16:9 art + two text lines, in a grid of `cols` across w
+local function tile_h(w, cols, gap) return ((w - gap * (cols - 1)) / cols - 14) * 9 / 16 + 66 end
+
+-- ---------------------------------------------------------------------------
+-- pages
+
+local TABS = { "MY GAMES", "ALL GAMES", "INSTALLED" }
+
+local function header(r)
+	local logo, rest = Gui_Cut(r, "left", 260, 20)
+	Draw_Text("MOD", logo.x, logo.y + 12, 36, "text")
+	Draw_Text("HACK", logo.x + Text_Width("MOD", 36) + 2, logo.y + 12, 36, "accent")
+	local info, mid = Gui_Cut(rest, "right", 260, 20)
+	local sel, changed = Gui_Tabs("tabs", mid, TABS, tab)
+	if changed then
+		tab, game_page, mod_page = sel, nil, nil
+		if pick then close_picker() end
+		want_focus = tab == 3 and "installed" or "games"
+	end
+	local n = 0
+	for _ in pairs(registry) do n = n + 1 end
+	local line = state == "loading" and "Loading the catalog..." or (#games .. " games  ·  " .. n .. " installed")
+	Draw_Text_Fit(line, info.x, info.y + 22, info.w, 15, "muted")
 end
 
 local function shown_games()
@@ -1164,10 +1287,8 @@ local function platform_rows(list_for)
 		counts[g.platform] = (counts[g.platform] or 0) + 1
 	end
 	table.sort(order, function(a, b) return platform_name(a) < platform_name(b) end)
-	local rows = { { text = "All", radio = true, checked = platform == nil, count = #list_for } }
-	for _, p in ipairs(order) do
-		rows[#rows + 1] = { text = platform_name(p), radio = true, checked = platform == p, count = counts[p], id = p }
-	end
+	local rows = { { text = "All platforms", on = platform == nil, count = #list_for } }
+	for _, p in ipairs(order) do rows[#rows + 1] = { text = platform_name(p), on = platform == p, count = counts[p], id = p } end
 	return rows
 end
 
@@ -1178,65 +1299,84 @@ local function installed_list()
 	return out
 end
 
-local function list_view()
-	local sub
-	if tab == 3 then
-		local n = 0
-		for _ in pairs(registry) do n = n + 1 end
-		sub = n .. " installed"
-	else
-		sub = #games .. " games"
-	end
-	if state == "loading" then sub = sub .. "  ·  loading..." end
-	UI_Title("ModHack", sub)
-	if message then UI_Text(message, "warn") end
-	if not has_library then UI_Text("This Saber can't list your library: hard mods need a newer Saber.", "warn") end
-	draw_notice()
-	draw_job()
-
-	if tab == 3 then
-		local list = installed_list()
-		if #list == 0 then UI_Text("Nothing installed yet.", "muted") end
-		local picked = UI_Grid("installed", #list, { cols = 3, aspect = 0.5625, cover = true }, function(i)
-			local it = list[i]
-			local m = it.m
-			return {
-				title = m and m.name or it.r.name, image = m and m.art,
-				sub = it.r.title .. "  ·  " .. (it.r.type == "hard" and "Hard" or "Soft"),
-				badge = m and status(m) == "update" and "Update" or nil,
-			}
-		end)
-		if picked then
-			local it = list[picked]
-			if it.m then
-				mod_page = it.m
-			else
-				say("This mod isn't in the catalog anymore" .. (state == "loading" and " (still loading)." or "."))
-			end
+local function installed_page(body)
+	local list = installed_list()
+	if #list == 0 then
+		if empty_card(body, "Nothing installed yet", "Mods you install show up here, with the game they're on.", "Browse all games") then
+			tab, want_focus = 2, "games"
 		end
-		UI_Hints({ { "A", "Open" }, { "LB / RB", "Tabs" }, { "B", "Close" } })
 		return
 	end
+	local cols = math.max(2, math.floor(body.w / 360))
+	local picked = Gui_Grid("installed", body, #list, { cols = cols, cell_h = tile_h(body.w, cols, 18), gap = 18 }, function(i)
+		local it = list[i]
+		local m = it.m
+		return {
+			title = m and m.name or it.r.name, image = m and (m.art or m.game.art) or nil,
+			sub = (it.r.copy == "1" and "on the copy " or "on ") .. it.r.title .. "  ·  " .. (it.r.type == "hard" and "Hard" or "Soft"),
+			badge = m and status(m) == "update" and "Update" or nil,
+		}
+	end)
+	if picked then
+		local it = list[picked]
+		if it.m then open_mod(it.m) else say("This mod isn't in the catalog anymore" .. (state == "loading" and " (still loading)." or ".")) end
+	end
+end
 
+local function list_page(body)
+	if tab == 3 then return installed_page(body) end
 	local base = {}
 	for _, g in ipairs(games) do if tab ~= 1 or #owned(g) > 0 then base[#base + 1] = g end end
 	local rows = platform_rows(base)
-	local side = UI_Sidebar("platforms", rows, { width = 280 })
-	if side then platform = rows[side].id end
+	local side, main = Gui_Cut(body, "left", 270, 24)
+	Gui_Panel(side, { color = Gui_Alpha("panel", 190) })
+	Gui_Group("platforms", { trap = "y" })
+	local sp = Gui_List("platforms", Gui_Inset(side, 10), #rows, 50, function(i, rr, st)
+		local row = rows[i]
+		local active = st.selected and st.focused
+		if active then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Mix("panel", "accent", 0.3), 10)
+		elseif st.hovered then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Alpha("text", 14), 10) end
+		if row.on then Draw_Rect(rr.x + 4, rr.y + 13, 4, rr.h - 26, "accent", 2) end
+		Draw_Text_Fit(row.text, rr.x + 20, rr.y + (rr.h - 19) / 2, rr.w - 76, 19, row.on and "text" or "muted")
+		Draw_Text(tostring(row.count), rr.x + rr.w - 16, rr.y + (rr.h - 15) / 2, 15, "muted", "right")
+		if active then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2, 10) end
+	end)
+	Gui_Group_End()
+	if sp then platform = rows[sp].id end
 
-	local q = UI_SearchBar("search", query, "Search games")
-	query = q
+	local bar, rest = Gui_Cut(main, "top", 54, 14)
+	local ref_r, search_r = Gui_Cut(bar, "right", 220, 12)
+	query = Gui_TextInput("search", search_r, query, "Search games")
+	if Gui_Button("refresh", ref_r, state == "loading" and "Refreshing..." or "Refresh catalog", { disabled = state == "loading" }) then
+		refresh_library()
+		refresh()
+	end
+	local line
+	line, rest = Gui_Cut(rest, "top", 22, 12)
 	local list = shown_games()
+	if message then
+		Draw_Text_Fit(message, line.x, line.y, line.w, 16, "warn")
+	elseif not has_library then
+		Draw_Text_Fit("This Saber can't list your library: hard mods need a newer Saber.", line.x, line.y, line.w, 16, "warn")
+	else
+		Draw_Text_Fit(#list .. (#list == 1 and " game" or " games") .. (tab == 1 and " in your library with mods" or " in the catalog"),
+			line.x, line.y, line.w, 16, "muted")
+	end
+
 	if #list == 0 then
 		if state == "loading" then
-			UI_Progress(-1, "Loading the catalog...")
-		elseif tab == 1 and #games > 0 then
-			UI_Text("None of the games in your library have mods in the catalog yet. Look in ALL GAMES.", "muted")
+			Gui_Progress(Gui_Center(rest, 420, 40), -1, "Loading the catalog...")
+		elseif tab == 1 and #games > 0 and query == "" and not platform then
+			if empty_card(rest, "No mods for your games yet", "None of the games in your library have mods in the catalog. Have a look through all of them.", "Browse all games") then
+				tab, want_focus = 2, "games"
+			end
 		else
-			UI_Text("No games here.", "muted")
+			empty_card(rest, "No games here", query ~= "" and ("Nothing matches \"" .. query .. "\".") or "Nothing for this platform.")
 		end
+		return
 	end
-	local picked = UI_Grid("games_" .. tab, #list, { cols = 3, aspect = 0.5625, cover = true }, function(i)
+	local cols = math.max(2, math.floor(rest.w / 330))
+	local picked = Gui_Grid("games", rest, #list, { cols = cols, cell_h = tile_h(rest.w, cols, 18), gap = 18 }, function(i)
 		local g = list[i]
 		local n = installed_count(g)
 		local t = { title = g.name, image = g.art }
@@ -1244,23 +1384,229 @@ local function list_view()
 		if n > 0 then t.badge = n .. " installed" elseif tab ~= 1 and #owned(g) > 0 then t.badge = "In library" end
 		return t
 	end)
-	if picked then game_page = list[picked] end
-	if UI_Button("refresh", state == "loading" and "Refreshing..." or "Refresh catalog") then
-		refresh_library()
-		refresh()
-	end
-	UI_Hints({ { "A", "Open" }, { "LB / RB", "Tabs" }, { "B", "Close" } })
+	if picked then open_game(list[picked]) end
 end
 
-local function view()
-	local sel, changed = UI_Tabs("tabs", { "MY GAMES", "ALL GAMES", "INSTALLED" }, tab)
-	if changed then
-		tab, game_page, mod_page, copy_page = sel, nil, nil, nil
+-- Left column head: Back, overline, title, chips. -> the column, for the rest
+local function page_head(main, overline, title, chip_list)
+	local col = Gui_Column(main, 10)
+	local top = col:next(40)
+	local back_r = { x = top.x, y = top.y, w = 120, h = 40 }
+	if Gui_Button("back", back_r, "Back", { size = 17 }) then go_back() end
+	Draw_Text_Fit(overline, back_r.x + back_r.w + 18, top.y + 11, top.w - back_r.w - 18, 16, "accent")
+	col:skip(4)
+	Gui_Label(col:next(54), title, { size = 44 })
+	chips(col:next(26), chip_list)
+	col:skip(8)
+	return col
+end
+
+local function game_view(body)
+	local g = game_page
+	local mine = owned(g)
+	local n = installed_count(g)
+	local side, main = Gui_Cut(body, "right", math.floor(body.w * 0.36), 36)
+
+	-- right: art + facts
+	local art_r, rest = Gui_Cut(side, "top", math.floor(side.w * 9 / 16), 16)
+	art(art_r, g.art, g.name, "cover", 14)
+	local names = {}
+	for _, e in ipairs(mine) do names[#names + 1] = e.title end
+	facts(rest, fact_rows({
+		{ "Platform", platform_name(g.platform) },
+		{ "Mods", tostring(#g.mods) },
+		{ "Installed", n > 0 and tostring(n) or nil },
+		{ "Your copy", #mine > 0 and table.concat(names, ", ") or "Not in your library" },
+	}, 4))
+
+	-- left: about + mods
+	local col = page_head(main, platform_name(g.platform):upper(), g.name, {
+		#mine > 0 and { "IN YOUR LIBRARY", "accent", true } or { "NOT IN YOUR LIBRARY", "muted" },
+		{ #g.mods .. (#g.mods == 1 and " MOD" or " MODS"), "text" },
+		n > 0 and { n .. " INSTALLED", "accent" } or nil,
+	})
+	local about = g.description ~= "" and g.description:gsub("\n", " ") or nil
+	if #mine == 0 then
+		about = (about and (about .. " ") or "") .. "Soft mods can be installed now and load when you play it; hard mods need the game in GAMES first."
 	end
-	if copy_page then return copy_view() end
-	if mod_page then return mod_view() end
-	if game_page then return game_view() end
-	return list_view()
+	if about then
+		local lines = math.min(4, #(Text_Wrap(about, 17, main.w) or {}))
+		Gui_Label(col:next(lines * 24), about, { size = 17, color = "muted", wrap = true })
+		col:skip(8)
+	end
+	local label = col:next(18)
+	Draw_Text("MODS", label.x, label.y, 14, "muted")
+	local picked = Gui_List("mods_" .. g.key, col:rest(), #g.mods, 92, function(i, rr, st) mod_row(g.mods[i], rr, st) end, { gap = 10 })
+	if picked then open_mod(g.mods[picked]) end
+end
+
+local function mod_view(body)
+	local m = mod_page
+	local st = status(m)
+	local r = registry[m.key]
+	local side, main = Gui_Cut(body, "right", math.floor(body.w * 0.40), 36)
+
+	-- right: the mod's picture (whole, letterboxed) + facts
+	local art_r, rest = Gui_Cut(side, "top", math.floor(side.w * 9 / 16), 16)
+	Draw_Rect(art_r.x, art_r.y, art_r.w, art_r.h, { 0, 0, 0, 150 }, 14)
+	if not (m.art and Gui_Image(art_r, m.art, { fit = "contain", radius = 14 })) then art(art_r, m.game.art, m.name, "cover", 14) end
+	local size = m.dl_size or (not m.url and m.size) or nil
+	local from = m.url and m.url:match("^https?://([^/]+)") or (m.homepage and m.homepage:match("^https?://([^/]+)"))
+	facts(rest, fact_rows({
+		{ "Game", m.game.name },
+		{ "Type", m.type == "hard" and "Hard mod: changes the game" or "Soft mod: loads on top" },
+		{ "Author", m.author },
+		{ "Version", m.version },
+		{ "Download", human_size(size) },
+		{ "From", from },
+		{ "Installed on", r and m.type == "hard" and r.title ~= "" and ((r.copy == "1" and "the copy " or "") .. r.title) or nil },
+	}, 7))
+
+	-- left: title, actions, about
+	local col = page_head(main, m.game.name:upper() .. "  ·  " .. platform_name(m.game.platform):upper(), m.name,
+		{ type_chip(m), status_chip(m) })
+	local act = col:next(62)
+	if st == "busy" then
+		Gui_Panel(act, { color = Gui_Alpha("panel", 220) })
+		Gui_Progress(Gui_Inset(act, 20, 10), job.frac or -1, job.phase or "Working...")
+	elseif st == "local" then
+		Gui_Label(act, "A mod with this folder name is already in Saber's mods folder (not installed by ModHack), so ModHack leaves it alone.",
+			{ size = 16, color = "muted", wrap = true })
+	else
+		local hard = m.type == "hard"
+		local label = (hard and "Install to Game..." or "Install")
+		if st == "update" then label = hard and "Update..." or "Update" end
+		if st == "installed" then label = hard and "Reinstall..." or "Reinstall" end
+		local can_remove = st == "installed" or st == "update"
+		local web = m.homepage and m.homepage ~= ""
+		local weights = { 1.5 }
+		if can_remove then weights[#weights + 1] = 1 end
+		if web then weights[#weights + 1] = 1 end
+		local cells = Gui_Split(act, "h", weights, 12)
+		if accent_button("act_main", cells[1], label) then install(m) end
+		local i = 2
+		if can_remove then
+			if Gui_Button("act_remove", cells[i], "Remove") then remove(m) end
+			i = i + 1
+		end
+		if web and Gui_Button("act_web", cells[i], "Web page") then Open_Url(m.homepage) end
+	end
+	col:skip(4)
+	local note = m.type == "hard"
+		and "Installs to a game in your library, directly or on a clone you name. Remove puts things back."
+		or "Kept apart from the game and loaded when it starts; turn it on / off from the game's Mods menu (X on its card > Mods)."
+	Gui_Label(col:next(22), note, { size = 15, color = "muted" })
+	col:skip(10)
+	local dr = col:rest()
+	if dr.h > 60 then
+		Gui_Panel(dr, { color = Gui_Alpha("panel", 150), shadow = false })
+		local inner = Gui_Inset(dr, 24, 20)
+		local sc = Gui_Scroll("about", inner)
+		local bc = Gui_Column(sc, 10)
+		paragraphs(bc, m.description ~= "" and m.description or "No description yet.", 18, "text", inner.w - 14)
+		Gui_Scroll_End(bc:used())
+	end
+end
+
+-- The "Install to Game..." popup. -> nothing; starts the job when the player is done
+local function draw_picker(w, h)
+	if not pick then return end
+	if not Gui_Is_Open("pick") then pick = nil return end
+	local m = pick.mod
+	local titles = {
+		game = "Install " .. m.name .. " to which game?",
+		how = "Install " .. m.name .. " to " .. (pick.target and pick.target.title or "") .. "?",
+		name = "Name the clone",
+	}
+	local open, c = Gui_Popup("pick", Gui_Center(Gui_Screen(), math.min(1100, w - 120), math.min(640, h - 150)), { title = titles[pick.step] })
+	if not open then pick = nil return end
+	local go = nil -- { target, plan } once picked
+
+	if pick.step == "game" then
+		local sub
+		sub, c = Gui_Cut(c, "top", 22, 14)
+		Draw_Text_Fit("Your games that match " .. m.game.name .. ". Pick one, then install directly or clone it first.", sub.x, sub.y, sub.w, 15, "muted")
+		local cols = math.min(4, math.max(2, #pick.targets))
+		local rr = registry[m.key]
+		local picked = Gui_Grid("pick_games", c, #pick.targets, { cols = cols, cell_h = tile_h(c.w, cols, 18), gap = 18 }, function(i)
+			local e = pick.targets[i]
+			return { title = e.title, sub = K.base_of(e.rom or e.root or ""), image = lib_art(e) or m.game.art,
+				badge = (rr and rr.target == e.root) and "Has this mod" or nil }
+		end)
+		if picked then picker_how(pick.targets[picked]) end
+
+	elseif pick.step == "how" then
+		local e = pick.target
+		local left, right = Gui_Cut(c, "left", math.floor(c.w * 0.4), 28)
+		local ar, info = Gui_Cut(left, "top", math.floor(left.w * 9 / 16), 14)
+		art(ar, lib_art(e) or m.game.art, e.title, "cover", 12)
+		Gui_Label({ x = info.x, y = info.y, w = info.w, h = 28 }, e.title, { size = 22, valign = "top" })
+		Draw_Text_Fit(e.rom or e.root or "", info.x, info.y + 34, info.w, 14, "muted")
+		if #pick.targets > 1 then
+			if Gui_Button("pick_change", { x = info.x, y = info.y + info.h - 48, w = info.w, h = 48 }, "Pick another game") then
+				pick.step, want_focus = "game", "pick_games"
+			end
+		end
+		local rc = Gui_Column(right, 16)
+		local ch = math.floor((right.h - 16) / 2)
+		local size = human_size(pick.size)
+		if choice("pick_clone", rc:next(ch), "Clone & install",
+			"Makes a full copy of " .. e.title .. (size and (" (" .. size .. ")") or "") .. " under a new name and installs " ..
+			m.name .. " there. Your original stays exactly as it is; both show up in GAMES.", "SAFEST") then
+			pick.step, want_focus = "name", "pick_go"
+		end
+		if choice("pick_direct", rc:next(ch), "Install directly",
+			"Changes " .. e.title .. "'s own files. ModHack backs up what it replaces, so Remove can put the original back.") then
+			go = { target = e }
+		end
+
+	else -- name
+		local e = pick.target
+		local col = Gui_Column(Gui_Inset(c, 0, 6), 14)
+		Gui_Label(col:next(48), "The clone is a separate game in GAMES with its own saves, next to " .. e.title .. ". " ..
+			m.name .. " is installed on the clone.", { size = 16, color = "muted", wrap = true })
+		pick.name = Gui_TextInput("pick_name", col:next(58), pick.name, "Name of the clone")
+		local plan, err = copy_plan(e, pick.name)
+		if plan and Exists(plan.dest) then plan, err = nil, "\"" .. plan.name .. "\" already exists. Pick another name." end
+		local info = col:next(22)
+		local size = human_size(pick.size)
+		Draw_Text_Fit(err or ("Saved as " .. K.base_of(plan.dest) .. (size and ("  ·  takes " .. size) or "")),
+			info.x, info.y, info.w, 15, err and "warn" or "muted")
+		col:skip(10)
+		local b = Gui_Split(col:next(60), "h", { 2, 1 }, 12)
+		if accent_button("pick_go", b[1], "Clone & install", { disabled = plan == nil }) and plan then
+			go = { target = e, plan = plan }
+		end
+		if Gui_Button("pick_back", b[2], "Back") then pick.step, want_focus = "how", "pick_clone" end
+	end
+	local back = Gui_Back()
+	Gui_Popup_End()
+
+	if go then
+		close_picker()
+		if not busy() then start_job(m, install_job, go.target, go.plan) end
+	elseif back then
+		if pick.step == "name" then pick.step, want_focus = "how", "pick_clone"
+		elseif pick.step == "how" and #pick.targets > 1 then pick.step, want_focus = "game", "pick_games"
+		else close_picker() end
+	end
+end
+
+-- Bottom-right cards: a job running away from its own page, and the last notice.
+local function toasts(w, h)
+	local y = h - 72
+	if job and mod_page ~= job.mod then
+		local r = { x = w - 500, y = y - 78, w = 460, h = 78 }
+		Gui_Panel(r, { color = Gui_Alpha("panel", 245) })
+		Gui_Progress(Gui_Inset(r, 20, 14), job.frac or -1, job.mod.name .. ": " .. (job.phase or ""))
+		y = r.y - 12
+	end
+	if notice and Time() < notice["until"] then
+		local tw = math.min(Text_Width(notice.text, 17) + 44, w - 80)
+		local r = { x = w - 40 - tw, y = y - 52, w = tw, h = 52 }
+		Gui_Panel(r, { color = Gui_Alpha("panel", 245), outline = Gui_Alpha("accent", 200) })
+		Draw_Text_Fit(notice.text, r.x + 22, r.y + 16, r.w - 44, 17, "text")
+	end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1276,11 +1622,31 @@ return {
 		load_registry()
 		refresh_library()
 		refresh()
-		UI_Open(view, function() Channel_Close() end)
+		want_focus = "games"
 	end,
 
-	frame = function()
+	frame = function(dt, w, h)
 		pump_job()
+		Draw_Wallpaper()
+		backdrop(mod_page and (mod_page.art or mod_page.game.art) or (game_page and game_page.art), w, h)
+		local screen = Gui_Inset(Gui_Screen(), math.floor(w * 0.04), 22, math.floor(w * 0.04), 70)
+		local head, body = Gui_Cut(screen, "top", 64, 22)
+		header(head)
+		if mod_page then mod_view(body) elseif game_page then game_view(body) else list_page(body) end
+		toasts(w, h)
+		draw_picker(w, h)
+		if want_focus then
+			Gui_Focus(want_focus)
+			want_focus = nil
+		end
+		if Gui_Back() then go_back() end
+		if pick then
+			Gui_Hints({ { "A", "Select" }, { "B", pick.step == "game" and "Cancel" or "Back" } })
+		elseif mod_page or game_page then
+			Gui_Hints({ { "A", "Select" }, { "LB / RB", "Tabs" }, { "B", "Back" } })
+		else
+			Gui_Hints({ { "A", "Open" }, { "LB / RB", "Tabs" }, { "B", "Close" } })
+		end
 	end,
 
 	on_close = function()
