@@ -72,8 +72,9 @@ folder.
 ## Hard mods (`hard/<Mod>/`)
 
 Change the game's own files: ROM hacks, files dropped into a PC game's folder. The game must be in the
-player's library (GAMES tab). Before installing, ModHack warns and recommends a **full copy** of the
-game under a new name (default `<Game> - <Mod>`), which then shows up in GAMES as its own game:
+player's library (GAMES tab). **Install to Game...** lists the library games the mod fits: pick one
+to install on it directly, or **Clone ... first** to make a full copy of the game under a new name
+(default `<Game> - <Mod>`) and install on that; the copy shows up in GAMES as its own game:
 
 - loose ROM: `<name>.<ext>` next to the original (side cover copied too)
 - `.cue` / `.gdi` / `.m3u` image: a folder `<name>/` with the image's files + `_Saber/saber.ini`

@@ -949,26 +949,34 @@ local function busy()
 	return false
 end
 
-local function confirm_original(m, e)
-	Dialog_Info("Install " .. m.name .. " on your original " .. e.title .. "?\n\n" ..
-		"ModHack backs up the files the mod replaces so Remove can try to put them back, " ..
-		"but a hard mod can't always be undone cleanly.", { "Install on the original", "Cancel" }, function(i)
-		if i == 1 and not busy() then start_job(m, install_job, e, nil) end
-	end)
+-- The copy page: name a clone of e, then install on the clone.
+local function open_clone(m, e)
+	local plan = copy_plan(e, e.title .. " - " .. m.name)
+	copy_page = { mod = m, target = e, name = plan and plan.name or e.title, size = plan and plan_size(plan) }
 end
 
-local function hard_warning(m, e)
-	Dialog_Info("HARD MOD\n\n" .. m.name .. " changes " .. e.title .. "'s files directly.\n\n" ..
-		"We recommend making a full copy of the game, under a different name, first and installing " ..
-		"the mod on the copy: the original stays untouched and both show up in GAMES.",
-		{ "Make a copy first (recommended)", "Install on the original", "Cancel" }, function(i)
-		if i == 1 then
-			local plan = copy_plan(e, e.title .. " - " .. m.name)
-			copy_page = { mod = m, target = e, name = plan and plan.name or e.title, size = plan and plan_size(plan) }
-		elseif i == 2 then
-			confirm_original(m, e)
-		end
-	end)
+-- "Install to Game...": the library games the mod fits, plus cloning one first.
+local function target_menu(m, targets)
+	local items = {}
+	for _, e in ipairs(targets) do
+		items[#items + 1] = { name = e.title, description = e.rom or e.root, Do = function()
+			if not busy() then start_job(m, install_job, e, nil) end
+		end }
+	end
+	local clone_text = "Copies the game under a new name and installs there; the original stays as it is"
+	if #targets == 1 then
+		items[#items + 1] = { name = "Clone " .. targets[1].title .. " first...", description = clone_text,
+			Do = function() open_clone(m, targets[1]) end }
+	else
+		items[#items + 1] = { name = "Clone a game first...", description = clone_text, Do = function()
+			local list = {}
+			for _, e in ipairs(targets) do
+				list[#list + 1] = { name = e.title, description = e.rom or e.root, Do = function() open_clone(m, e) end }
+			end
+			Dialog_Menu("Clone which game?", list)
+		end }
+	end
+	Dialog_Menu("Install " .. m.name .. " to which game?", items)
 end
 
 local function install(m)
@@ -987,14 +995,8 @@ local function install(m)
 	if #targets == 0 then
 		Dialog_Info(m.name .. " is a hard mod: it changes the game itself, so " .. m.game.name ..
 			" has to be in your library (GAMES tab) first. Install it from its disc or drive, then come back.", { "OK" })
-	elseif #targets == 1 then
-		hard_warning(m, targets[1])
 	else
-		local items = {}
-		for _, e in ipairs(targets) do
-			items[#items + 1] = { name = e.title, description = e.rom or e.root, Do = function() hard_warning(m, e) end }
-		end
-		Dialog_Menu("Install " .. m.name .. " on which game?", items)
+		target_menu(m, targets)
 	end
 end
 
@@ -1086,11 +1088,11 @@ local function mod_view()
 		UI_Text("A mod with this folder name is already in Saber's mods folder (not installed by ModHack), so ModHack leaves it alone.", "muted")
 	else
 		if st == "available" then
-			if UI_Button("install", m.type == "hard" and "Install..." or "Install") then install(m) end
+			if UI_Button("install", m.type == "hard" and "Install to Game..." or "Install") then install(m) end
 		elseif st == "update" then
-			if UI_Button("install", "Update") then install(m) end
+			if UI_Button("install", m.type == "hard" and "Update..." or "Update") then install(m) end
 		else
-			if UI_Button("install", "Reinstall") then install(m) end
+			if UI_Button("install", m.type == "hard" and "Reinstall..." or "Reinstall") then install(m) end
 		end
 		if st == "installed" or st == "update" then
 			if UI_Button("remove", "Remove") then remove(m) end
@@ -1108,7 +1110,8 @@ local function mod_view()
 		UI_Text("Soft mod: kept in Saber's mods folder, apart from the game, and loaded when the game starts. " ..
 			"Turn it on or off from the game's Mods menu (X on its card > Mods).", "muted")
 	else
-		UI_Text("Hard mod: changes the game's own files. ModHack recommends installing it on a full copy of the game.", "warn")
+		UI_Text("Hard mod: changes the game's own files. Install it to a game in your library, or clone the game first " ..
+			"to keep the original as it is.", "muted")
 	end
 	if m.url then UI_Text("Downloads from " .. (m.url:match("^https?://([^/]+)") or m.url), "muted") end
 	UI_Hints({ { "A", "Select" }, { "B", "Back" } })
