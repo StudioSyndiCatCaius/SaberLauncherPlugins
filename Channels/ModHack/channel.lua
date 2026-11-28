@@ -10,7 +10,8 @@
 --   mods/<platform>/<Game>/thumbnail.*      optional art (also cover.*)
 --   mods/<platform>/<Game>/<Mod>/mod.ini    name, author, version, description, type = soft | hard,
 --                                           url (external download), file, homepage, crc
---   mods/<platform>/<Game>/<Mod>/install.lua  optional install script (MODS.md)
+--   mods/<platform>/<Game>/<Mod>/install.lua  optional install script (MODS.md); the table it returns
+--                                           may also hold the mod.ini fields, so it can replace mod.ini
 --   mods/<platform>/<Game>/<Mod>/...        any other files (a soft mod's mod.lua, a patch...)
 --
 -- SOFT mods live apart from the game, in APP/mods/<platform>/<Game>/<Mod>/, and Saber loads them when
@@ -248,6 +249,51 @@ end
 
 local loading_done
 
+-- Mod metadata comes from mod.ini and / or fields of the table install.lua returns (so a mod can be
+-- just an install.lua); mod.ini wins. Kept as two layers since they arrive in any order.
+local MOD_FIELDS = { "name", "author", "version", "description", "url", "file", "homepage", "crc", "size", "image" }
+
+local function apply_mod_meta(m)
+	local ini, script = m.meta.ini, m.meta.script
+	local function get(k) return ini[k] or script[k] end
+	m.name = get("name") or m.folder
+	m.author = get("author") or ""
+	m.version = get("version") or ""
+	m.description = get("description") or ""
+	m.url, m.file, m.homepage = get("url"), get("file"), get("homepage")
+	m.crc = get("crc") and get("crc"):lower():gsub("^0x", "") or nil
+	m.dl_size = tonumber(get("size"))
+	local image = get("image")
+	if image and image:match("^https?://") then m.art = image else m.art = m.repo_art end
+end
+
+-- The metadata fields of an install.lua, read without running its install: the chunk runs with no
+-- io / os / Saber API (only string / table / math...), so browsing the catalog can't touch any files.
+-- This only keeps catalog browsing side-effect free; the script gets the full API when it installs.
+local SANDBOX = { "string", "table", "math", "utf8", "pairs", "ipairs", "next", "select", "type", "tostring",
+	"tonumber", "assert", "error", "pcall", "rawget", "rawset", "rawequal", "rawlen", "setmetatable", "getmetatable" }
+
+local function script_meta(text)
+	local env = {}
+	for _, k in ipairs(SANDBOX) do env[k] = _G[k] end
+	local fn = load(text or "", "=install.lua", "t", env)
+	if not fn then return {} end
+	local ok, t = pcall(fn)
+	if not ok or type(t) ~= "table" then return {} end
+	local out = {}
+	for _, k in ipairs(MOD_FIELDS) do
+		local v = t[k]
+		if k == "description" and type(v) == "table" then -- a list of paragraphs
+			local parts = {}
+			for _, p in ipairs(v) do if type(p) == "string" then parts[#parts + 1] = p end end
+			v = table.concat(parts, "\n")
+		end
+		if type(v) == "number" then v = tostring(v) end
+		if type(v) == "string" and v ~= "" then out[k] = v end
+	end
+	return out
+end
+
 local function use_meta(target, text, kind)
 	if kind == "ids" then
 		for line in (text or ""):gmatch("[^\r\n]+") do
@@ -256,20 +302,21 @@ local function use_meta(target, text, kind)
 		end
 		return
 	end
+	if kind == "script" or kind == "mod" then
+		if kind == "script" then
+			target.meta.script = script_meta(text)
+		else
+			local t = K.ini_parse(text)
+			target.meta.ini = {}
+			for _, k in ipairs(MOD_FIELDS) do if t[k] and t[k] ~= "" then target.meta.ini[k] = t[k] end end
+		end
+		return apply_mod_meta(target)
+	end
 	local t = K.ini_parse(text)
 	target.name = t.name or target.name
 	target.description = t.description or target.description
 	-- game.ini image = a web picture: Saber fetches URL images on demand, in memory only (never saved)
-	if kind == "game" and t.image and t.image:match("^https?://") then target.art = t.image end
-	if kind == "mod" then
-		target.author = t.author or ""
-		target.version = t.version or ""
-		target.url = t.url
-		target.file = t.file
-		target.homepage = t.homepage
-		target.crc = t.crc and t.crc:lower():gsub("^0x", "") or nil
-		target.dl_size = tonumber(t.size)
-	end
+	if t.image and t.image:match("^https?://") then target.art = t.image end
 end
 
 -- A small catalog file, cached by its blob sha (a changed file has a new sha).
@@ -357,14 +404,19 @@ local function read_tree(src, tree)
 			if not mods_by[key] then -- an earlier source has it
 				local m = { key = key, game = g, folder = mt.folder, name = mt.folder, author = "", version = "",
 					description = "", type = mt.type, files = files, source = src, size = 0,
-					art = art_of(src, files) }
+					meta = { ini = {}, script = {} } }
+				m.repo_art = art_of(src, files)
+				m.art = m.repo_art
 				local shas = {}
 				for _, f in ipairs(files) do
 					shas[#shas + 1] = f.rel .. "=" .. f.sha
 					m.size = m.size + f.size
 					local lower = f.rel:lower()
 					if lower == "mod.ini" then fetch_meta(src, f, m, "mod") end
-					if lower == "install.lua" then m.script = f end
+					if lower == "install.lua" then
+						m.script = f
+						fetch_meta(src, f, m, "script")
+					end
 				end
 				table.sort(shas)
 				m.sig = table.concat(shas, ";")
@@ -600,6 +652,36 @@ local function make_ctx(m, stage, target, extra)
 		local i = wait_for(function() return answer or nil end)
 		return i ~= 0 and i or nil
 	end
+	-- Loads a web page / API answer into memory (waits): returns the body, raises on failure.
+	ctx.get = function(url, headers)
+		local res = nil
+		Http_Get(url, function(ok, body, code) res = { ok = ok, body = body, code = code } end, headers)
+		res = wait_for(function() return res end)
+		if not res.ok then error("Couldn't load " .. url .. " (" .. tostring(res.code or res.body or "no answer") .. ")") end
+		return res.body
+	end
+	-- ctx.get + Json_Decode.
+	ctx.json = function(url, headers)
+		local v = Json_Decode(ctx.get(url, headers))
+		if v == nil then error(url .. " didn't answer with JSON") end
+		return v
+	end
+	-- A GitHub release's asset whose name matches a Lua pattern: {url, name, size, tag}, or nil, err
+	-- (doesn't raise, so a script can fall back to a pinned URL). tag = nil: the latest release.
+	ctx.github_release = function(repo, pattern, tag)
+		local api = "https://api.github.com/repos/" .. repo .. "/releases/" .. (tag and ("tags/" .. tag) or "latest")
+		local ok, rel = pcall(ctx.json, api)
+		if not ok then return nil, tostring(rel) end
+		if type(rel) ~= "table" or type(rel.assets) ~= "table" then return nil, "no release on " .. repo end
+		for _, a in ipairs(rel.assets) do
+			if type(a.name) == "string" and (a.name:match(pattern) or a.name:lower():match(pattern)) then
+				return { url = a.browser_download_url, name = a.name, size = a.size, tag = rel.tag_name }
+			end
+		end
+		return nil, "release " .. tostring(rel.tag_name) .. " of " .. repo .. " has no file matching " .. pattern
+	end
+	ctx.rom_crc = K.rom_crc
+	ctx.crc_hex = K.crc_hex
 	ctx.patches = function(dir)
 		local out = {}
 		for _, rel in ipairs(K.walk(dir or ctx.files)) do
@@ -617,6 +699,8 @@ local function load_script(path)
 	if not fn then error("install.lua: " .. tostring(err)) end
 	local s = fn()
 	if type(s) ~= "table" then error("install.lua must return a table") end
+	s.install = s.install or s.OnInstall
+	s.uninstall = s.uninstall or s.OnUninstall
 	return s
 end
 

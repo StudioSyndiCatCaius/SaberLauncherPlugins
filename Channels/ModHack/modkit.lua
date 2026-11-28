@@ -207,6 +207,16 @@ end
 
 function K.crc_hex(n) return string.format("%08x", n) end
 
+-- CRC32 (hex) of a ROM file, leaving out a 512-byte copier header (size % 1024 == 512, SNES / Genesis
+-- dumps), since patches are made for the headerless ROM. Returns crc, had_header; nil when unreadable.
+function K.rom_crc(path)
+	local data = K.read(path)
+	if not data then return nil end
+	local headered = #data % 1024 == 512
+	if headered then data = data:sub(513) end
+	return K.crc_hex(K.crc32(data)), headered
+end
+
 -- ---------------------------------------------------------------------------
 -- patch buffers
 
@@ -365,11 +375,13 @@ function K.bps(src, p, opts)
 		pos = pos + meta
 		local want_src, want_tgt = u32le(p, #p - 11), u32le(p, #p - 7)
 		-- a SNES ROM with a 512-byte copier header the patch wasn't made for
-		if #src ~= src_size and #src == src_size + 512 then src = src:sub(513) end
+		local stripped = false
+		if #src ~= src_size and #src == src_size + 512 then src, stripped = src:sub(513), true end
 		if #src ~= src_size then
 			return { err = string.format("this patch is for a different file (%d bytes, yours is %d)", src_size, #src) }
 		end
-		local crc = opts.crc or K.crc32(src)
+		-- opts.crc is the whole file's: no use once the header is gone
+		local crc = (not stripped and opts.crc) or K.crc32(src)
 		if crc ~= want_src then
 			return { err = string.format("this patch is for a different version of the game (CRC %08x, yours is %08x)", want_src, crc) }
 		end

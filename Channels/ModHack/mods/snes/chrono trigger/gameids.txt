@@ -1,0 +1,5 @@
+# Chrono Trigger (USA): No-Intro / GoodSNES names, CRC32 with no copier header
+Chrono Trigger (USA)
+Chrono Trigger (U) [!]
+Chrono Trigger (U)
+2d206bf7

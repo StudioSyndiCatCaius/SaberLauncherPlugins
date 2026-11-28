@@ -44,7 +44,7 @@ Every file in the mod folder is part of the mod. These are special:
 | File | |
 |---|---|
 | `mod.ini` | `name`, `author`, `version`, `description` (repeat the line for more paragraphs), `url`, `file`, `size`, `homepage`, `crc` |
-| `install.lua` | optional install script (below) |
+| `install.lua` | optional install script (below); can also hold the `mod.ini` fields, so a mod can be just an `install.lua` |
 | `thumbnail.*` / `preview.*` | 16:9 art |
 
 - `url`: an external download (most mods: the archive from the author's own site, GitHub release,
@@ -87,9 +87,21 @@ Remove: a copy is deleted. On the original, the files the mod backed up are put 
 
 ## install.lua
 
-Returns a table with `install(m)` and optionally `uninstall(m)`. Both run as a coroutine, so long
-loops are fine; call `m.step()` in tight ones so Saber keeps drawing. Raise an error (`error("...")`)
-to fail; the player sees the message and a copy made for the install is deleted.
+For mods whose install is more than "apply the one patch" / "copy the download": patches hosted
+somewhere `url` can't point to (latest GitHub release), checks with clear messages, several files or
+patches, editing a game's config, picking options with `m.ask`...
+
+Returns a table with `install(m)` and optionally `uninstall(m)` (`OnInstall` / `OnUninstall` work
+too). Both run as a coroutine, so long loops are fine; call `m.step()` in tight ones so Saber keeps
+drawing. Raise an error (`error("...")`) to fail; the player sees the message and a copy made for the
+install is deleted.
+
+The table can also hold the mod's catalog info, the same fields as `mod.ini`: `name`, `author`,
+`version`, `description` (a string or a list of paragraphs), `url`, `file`, `size`, `homepage`, `crc`,
+plus `image` (an `http(s)://` picture for the mod's tile, like `game.ini`'s). `mod.ini` wins when both
+set a field. ModHack reads these while browsing by running the file with no file / network / Saber API
+(only `string`, `table`, `math`...), so keep the top level to plain values and local constants; the
+install functions get the full API when they run.
 
 ```lua
 -- hard/Restored Content/install.lua: a PC mod whose zip holds an "override" folder
@@ -129,9 +141,14 @@ What `m` holds:
 | `m.backup(path)` | save a game file before changing it; Remove restores it (no-op on a copy) |
 | `m.patch(file, patch [, out])` | apply an `.ips` / `.bps` (backs `file` up first) |
 | `m.patches([dir])` | the `.ips` / `.bps` files below dir (default `m.files`) |
-| `m.fetch(url, path)` | download another file (waits) |
+| `m.fetch(url, path)` | download another file (waits); returns path |
+| `m.get(url [, headers])` / `m.json(url [, headers])` | load a page / API answer into memory (waits; raises on failure) |
+| `m.github_release(repo, pattern [, tag])` | the asset of a release (default: the latest) whose name matches a Lua pattern: `{url, name, size, tag}`, or `nil, err` (doesn't raise, so you can fall back to a pinned URL) |
+| `m.rom_crc(path)` | CRC32 hex of a ROM file without its 512-byte copier header, and whether it had one |
 | `m.ask(text, {options})` | ask the player; returns the picked index or nil |
 | `m.progress(frac, text)` | the progress line (`frac < 0` = busy) |
-| `m.crc32(data)`, `m.step()`, `m.log(text)` | |
+| `m.crc32(data)`, `m.crc_hex(n)`, `m.step()`, `m.log(text)` | |
+
+A full example, a hack whose patch is a GitHub release asset: `mods/snes/chrono trigger/hard/shrek trigger/install.lua`.
 
 Not built in yet: xdelta / UPS patches, 7z / rar archives.
