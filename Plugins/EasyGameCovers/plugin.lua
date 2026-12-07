@@ -7,6 +7,8 @@
 --   region picked from the ID); images without an ID (.gcz) by file name from libretro-thumbnails (GitHub)
 --   Switch: by the title ID in the file name ("[0100...]"): the game's eShop icon (square, as on the
 --   Switch's own home menu) from https://api.nlib.cc, falling back to https://tinfoil.media
+--   Xbox: the XBE's title ID ("MS-004") is looked up in libretro's redump list; box art from
+--   libretro-thumbnails (GitHub)
 -- Covers are downloaded on demand (never bundled) into this plugin's covers/ folder.
 -- Needs Online Mode (Settings) to download; covers already on disk are always shown.
 
@@ -46,6 +48,7 @@ local SOURCES = {
     gc = GAMETDB,
     wii = GAMETDB,
     switch = "https://api.nlib.cc/nx/",
+    xbox = libretro_boxarts("Microsoft - Xbox"),
 }
 -- Switch: a second source for icons nlib doesn't have
 local TINFOIL = "https://tinfoil.media/ti/"
@@ -91,6 +94,7 @@ local NAME_LISTS = {
     dc = LIBRETRO_DB .. "redump/Sega%20-%20Dreamcast.dat",
     gc = LIBRETRO_DB .. "redump/Nintendo%20-%20GameCube.dat",
     wii = LIBRETRO_DB .. "redump/Nintendo%20-%20Wii.dat",
+    xbox = LIBRETRO_DB .. "redump/Microsoft%20-%20Xbox.dat",
 }
 for plat, sys in pairs(ROM_SYSTEMS) do
     SOURCES[plat] = libretro_boxarts(sys)
@@ -191,6 +195,22 @@ local function load_names(plat)
         end
         -- suffix-stripped serials only where no disc has that exact serial
         for k, v in pairs(fallback) do map[k] = map[k] or v end
+    elseif plat == "xbox" then
+        -- redump: game ( name "Halo - Combat Evolved (USA)" serial "MS-004" ... ). Saber's serial is
+        -- the XBE's title ID in the same form. Releases share one: the US one is preferred (then
+        -- World, Europe), libretro's thumbnails are mostly filed under it.
+        local RANK = { USA = 1, World = 2, Europe = 3 }
+        local rank = {}
+        for line in text:gmatch("[^\r\n]+") do
+            local n = line:match('^%s*name%s+"(.*)"')
+            if n then last = n end
+            local s = line:match('^%s*serial%s+"([^"]+)"')
+            if s and last then
+                s = s:upper()
+                local r = RANK[last:match("%((%a+)")] or 9
+                if not map[s] or r < rank[s] then map[s], rank[s] = last, r end
+            end
+        end
     else
         for line in text:gmatch("[^\r\n]+") do
             local c = line:match('^%s*comment%s+"(.*)"')
@@ -265,6 +285,14 @@ local function cover_url(game, st)
         -- ROMs: an unknown (or unhashed) dump may still be No-Intro named
         if not name and game.kind == "rom" then name = game.file end
         if not name then return false end
+        if game.platform == "xbox" then
+            -- "Halo - Combat Evolved (USA, Canada) (Rev 1)" may be filed under a shorter name
+            local urls = {}
+            for _, n in ipairs(name_variants(name)) do
+                urls[#urls + 1] = SOURCES.xbox .. url_encode((n:gsub('[&%*/:`<>%?\\|"]', "_"))) .. ".png"
+            end
+            return urls
+        end
         name = name:gsub('[&%*/:`<>%?\\|"]', "_") -- libretro thumbnail naming rule
         return SOURCES[game.platform] .. url_encode(name) .. ".png"
     end
@@ -399,7 +427,7 @@ end
 return {
     name = "EasyGameCovers",
     version = "1.4",
-    description = "Downloads box art for inserted PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, Switch games and ROMs on inserted drives.",
+    description = "Downloads box art for inserted PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, Switch and Xbox games and ROMs on inserted drives.",
 
     settings = {
         style = { name = "Cover Style", description = "Flat box scans or 3D case renders", type = 'enum', options = { 'Flat', '3D' }, default = 1, order = 1 },

@@ -38,7 +38,7 @@ Saber reports that the app isn't installed on this PC.
 |---|---|
 | **Cemu** | Wii U emulator 2.6 (official zip). Normal game-list window; no controller-first UI. |
 | **Xenia** | Xenia Canary (Xbox 360), pinned build `02d2cb5`. Opens games via File > Open; no controller-first UI. |
-| **Xemu** | xemu 0.8.139 (original Xbox), starts fullscreen with controller-navigable menus. Needs your own BIOS/MCPX/HDD. |
+| **Xemu** | xemu 0.8.140 (original Xbox, official zip). Saber's Xbox games (`.iso` / `.xiso` XISO images) use it right after install: fullscreen, BIOS / HDD set up, Guide left to Saber's Home, per-game quicksave in the Home menu. Needs your own `mcpx_1.0.bin` and `Complex_4627.bin`: put them in a USB drive's `bios` folder and use Saber's Install BIOS card (a blank HDD image is downloaded if you have none). |
 | **Eden** | Eden 0.2.1 (Nintendo Switch, official zip). Saber's Switch games use it right after install: fullscreen, controller set up, mods from the Mods menu, updates / DLC kept beside the game. Needs your own `prod.keys` (and firmware for some games): put them in a USB drive's `bios` folder and use Saber's Install BIOS card. |
 | **Steam** | Links your installed Steam (registry / Program Files), opening with `-gamepadui`. Nothing is downloaded. |
 | **QuiverLauncher** | Big Quiver Launcher (the Big Picture fork of Quiver 4, alpha): links an existing install, or installs it silently; opens with `--bigpicture`. |
