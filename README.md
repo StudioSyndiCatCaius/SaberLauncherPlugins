@@ -41,7 +41,7 @@ Saber reports that the app isn't installed on this PC.
 | **Xemu** | xemu 0.8.140 (original Xbox, official zip). Saber's Xbox games (`.iso` / `.xiso` XISO images) use it right after install: fullscreen, BIOS / HDD set up, Guide left to Saber's Home, per-game quicksave in the Home menu. Needs your own `mcpx_1.0.bin` and `Complex_4627.bin`: put them in a USB drive's `bios` folder and use Saber's Install BIOS card (a blank HDD image is downloaded if you have none). |
 | **Eden** | Eden 0.2.1 (Nintendo Switch, official zip). Saber's Switch games use it right after install: fullscreen, controller set up, mods from the Mods menu, updates / DLC kept beside the game. Needs your own `prod.keys` (and firmware for some games): put them in a USB drive's `bios` folder and use Saber's Install BIOS card. |
 | **Steam** | Links your installed Steam (registry / Program Files), opening with `-gamepadui`. Nothing is downloaded. |
-| **QuiverLauncher** | Big Quiver Launcher (the Big Picture fork of Quiver 4, alpha): links an existing install, or installs it silently; opens with `--bigpicture`. |
+| **RecompLauncher** | RecompLauncher 0.95 beta 1 ([elripalda/RecompLauncher](https://github.com/elripalda/RecompLauncher)): installs, updates and starts recompiled / decompiled PC ports of console games. Links an existing install, or runs its installer silently; opens in Big Picture mode (`--bigpicture`). |
 
 | Plugin | What it does | Online |
 |---|---|---|
@@ -50,7 +50,14 @@ Saber reports that the app isn't installed on this PC.
 | **GameWiki** | Shows the Wikipedia summary of inserted games (opensearch + REST summary API), cached for offline use. Text is CC BY-SA. | Yes |
 
 Keep `app.lua` fields as plain string literals: the store reads `name`, `version`, `description`, `download`, `icon` and
-`thumb` from the text before it runs the file.
+`thumb` from the text before it runs the file. When it runs it, the script gets the same globals as at play time
+(`SAVE_DIR`, `PLUGIN_DIR`, the plugin API), so top-level code like `local MINE = SAVE_DIR .. "\\settings.ini"` is fine.
+
+## Games
+
+`Games/<platform>/<Game>/` keeps everything about one game in one place: which games it is, its info, Saber's
+setup for it and its mods. Saber mirrors the small text files at the top of each game folder into
+`APP/gamedata/`; ModHack reads the same folder for its mod catalog. See [Games/README.md](Games/README.md).
 
 ## Styles (Saber Styler)
 

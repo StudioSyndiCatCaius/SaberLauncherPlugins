@@ -1,18 +1,21 @@
 -- ModHack: download game mods and ROM hacks.
 --
--- Catalog: each source repo's Channels/ModHack/mods/ folder (sources.txt, same format as the Channel
--- Shop; one GitHub tree call per source, cached in SAVE_DIR/cache so the catalog also shows offline).
--- info.toml's shop_exclude = "mods" keeps the Channel Shop from installing the catalog with the channel.
--- The layout mirrors Saber's own mods folder (APP/mods), see MODS.md:
+-- Catalog: each source repo's Games/ folder (sources.txt, same format as the Channel Shop; one GitHub
+-- tree call per source, cached in SAVE_DIR/cache so the catalog also shows offline). Games/ holds
+-- everything Saber knows about a game in one folder (its ids, its info, Saber's preconfig.lua, its
+-- mods); ModHack reads the ids / info / art and the mods/ folder, see MODS.md:
 --
---   mods/<platform>/<Game>/gameids.txt      serials / ROM names / CRC32s / titles the game matches
---   mods/<platform>/<Game>/game.ini         optional: name, description, image (web URL, fetched on demand, never saved)
---   mods/<platform>/<Game>/thumbnail.*      optional art (also cover.*)
---   mods/<platform>/<Game>/<Mod>/mod.ini    name, author, version, description, type = soft | hard,
+--   Games/<platform>/<Game>/gameids.txt      serials / ROM names / CRC32s / titles the game matches
+--   Games/<platform>/<Game>/game.ini         optional: name, description, image (web URL, fetched on demand, never saved)
+--   Games/<platform>/<Game>/thumbnail.*      optional art (also cover.*)
+--   Games/<platform>/<Game>/mods/<soft|hard>/<Mod>/mod.ini    name, author, version, description,
 --                                           url (external download), file, homepage, crc
---   mods/<platform>/<Game>/<Mod>/install.lua  optional install script (MODS.md); the table it returns
+--   .../<Mod>/install.lua                    optional install script (MODS.md); the table it returns
 --                                           may also hold the mod.ini fields, so it can replace mod.ini
---   mods/<platform>/<Game>/<Mod>/...        any other files (a soft mod's mod.lua, a patch...)
+--   .../<Mod>/...                            any other files (a soft mod's mod.lua, a patch...)
+--
+-- Older source repos with the catalog in Channels/ModHack/mods/<platform>/<Game>/<soft|hard>/<Mod>/
+-- are still read (LEGACY_ROOT).
 --
 -- SOFT mods live apart from the game, in APP/mods/<platform>/<Game>/<Mod>/, and Saber loads them when
 -- the game starts (the game's Mods menu turns them on / off). HARD mods change the game's own files
@@ -34,7 +37,8 @@ local K = dofile(CHANNEL_DIR .. "/modkit.lua")
 local I = dofile(CHANNEL_DIR .. "/installers.lua")
 
 local DEFAULT_SOURCES = { "StudioSyndiCatCaius/SaberLauncherPlugins@main" }
-local ROOT = "Channels/ModHack/mods/"
+local ROOT = "Games/"                          -- Games/<platform>/<Game>/mods/<soft|hard>/<Mod>/
+local LEGACY_ROOT = "Channels/ModHack/mods/"   -- <platform>/<Game>/<soft|hard>/<Mod>/ (older repos)
 local MODS_DIR = SABER_DIR .. "/mods"
 local STAGE = SAVE_DIR .. "/stage"
 local CACHE = SAVE_DIR .. "/cache"
@@ -503,6 +507,12 @@ function loading_done()
 	pending = pending - 1
 	if pending > 0 then return end
 	attach_sites()
+	-- Games/ also holds games that only have Saber data (a preconfig.lua...): nothing to show here
+	local kept = {}
+	for _, g in ipairs(games) do
+		if #g.mods > 0 or (g.sites and #g.sites > 0) then kept[#kept + 1] = g end
+	end
+	games = kept
 	table.sort(games, function(a, b) return a.name:lower() < b.name:lower() end)
 	for _, g in ipairs(games) do
 		table.sort(g.mods, function(a, b) return a.name:lower() < b.name:lower() end)
@@ -524,8 +534,18 @@ end
 local function read_tree(src, tree)
 	local by_game = {} -- "plat/Game" -> { plat, folder, files, mods = { folder -> files } }
 	for _, e in ipairs(tree) do
-		if e.type == "blob" and type(e.path) == "string" and e.path:sub(1, #ROOT) == ROOT then
-			local plat, gfolder, rest = e.path:sub(#ROOT + 1):match("^([^/]+)/([^/]+)/(.+)$")
+		local plat, gfolder, rest, mods_rest = nil, nil, nil, nil
+		if e.type == "blob" and type(e.path) == "string" then
+			if e.path:sub(1, #ROOT) == ROOT then
+				plat, gfolder, rest = e.path:sub(#ROOT + 1):match("^([^/]+)/([^/]+)/(.+)$")
+				-- the game's mods are in its mods/ folder; anything else below it isn't ModHack's
+				mods_rest = rest and rest:match("^[Mm][Oo][Dd][Ss]/(.+)$")
+			elseif e.path:sub(1, #LEGACY_ROOT) == LEGACY_ROOT then
+				plat, gfolder, rest = e.path:sub(#LEGACY_ROOT + 1):match("^([^/]+)/([^/]+)/(.+)$")
+				mods_rest = rest
+			end
+		end
+		do
 			if plat and not plat:match("^[_%.]") and not gfolder:match("^[_%.]") then
 				plat = plat:lower()
 				local gk = plat .. "/" .. gfolder
@@ -535,7 +555,7 @@ local function read_tree(src, tree)
 					by_game[gk] = g
 				end
 				local f = { path = e.path, sha = e.sha or "", size = tonumber(e.size) or 0 }
-				local kind, mfolder, rel = rest:match("^([^/]+)/([^/]+)/(.+)$")
+				local kind, mfolder, rel = (mods_rest or ""):match("^([^/]+)/([^/]+)/(.+)$")
 				kind = kind and kind:lower()
 				if not rest:find("/") then
 					f.rel = rest

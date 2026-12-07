@@ -1,17 +1,23 @@
 # Adding mods to ModHack
 
-ModHack reads the `Channels/ModHack/mods/` folder of every repo in its `sources.txt`. To add a mod,
-add a folder there and push. No index file to update.
+ModHack reads the `Games/` folder of every repo in its `sources.txt`: the repo's one folder per game,
+shared with Saber's own game data (`preconfig.lua`, see `Games/README.md` at the repo's top). To add a
+mod, add a folder under the game's `mods/` and push. No index file to update.
 
 ```
-mods/<platform>/<game>/
+Games/<platform>/<game>/
     gameids.txt          which games this is (required)
     game.ini             name, description, image (optional)
     thumbnail.png        game art, 16:9 (optional; also preview.* / cover.*)
     presets.ini          Mods-menu presets for its soft mods (optional, Saber's format)
-    soft/<Mod>/          soft mods
-    hard/<Mod>/          hard mods
+    preconfig.lua        Saber's setup for the game (not ModHack's: Games/README.md)
+    mods/soft/<Mod>/     soft mods
+    mods/hard/<Mod>/     hard mods
 ```
+
+ModHack lists a game only when it has mods (or a mod site covers it), so games with only Saber data
+don't show up empty. Repos with the older layout, `Channels/ModHack/mods/<platform>/<game>/<soft|hard>/<Mod>/`,
+are still read.
 
 `<platform>` is Saber's platform folder: `pc`, `ps1`, `ps2`, `psp`, `nes`, `snes`, `n64`, `gb`,
 `gbc`, `gba`, `nds`, `3ds`, `gc`, `wii`, `switch`, `md`, `sms`, `gg`, `pce`, `dc`, `a2600`, `ps3`. Folders
@@ -154,7 +160,7 @@ What `m` holds:
 | `m.progress(frac, text)` | the progress line (`frac < 0` = busy) |
 | `m.crc32(data)`, `m.crc_hex(n)`, `m.step()`, `m.log(text)` | |
 
-A full example, a hack whose patch is a GitHub release asset: `mods/snes/chrono trigger/hard/shrek trigger/install.lua`.
+A full example, a hack whose patch is a GitHub release asset: `Games/snes/chrono trigger/mods/hard/shrek trigger/install.lua`.
 
 Archives: a `url` download (or `m.unpack`) that is a `.zip` is unpacked by Saber; `.7z` and `.rar`
 use 7-Zip when it's installed (`Program Files\7-Zip`, or `APP/apps/7-Zip/`), else Windows' own
