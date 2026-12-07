@@ -493,8 +493,240 @@ local failed = {}  -- serial -> reason, after a failed attempt (cleared by the a
 local queue = {}   -- games waiting for the downloader
 local busy = false -- a progress dialog is running the queue
 
+-- ---------------------------------------------------------------------------
+-- IGDB (igdb.com): covers found by the game's NAME, so mods / romhacks / fan games with their own
+-- IGDB page (e.g. "CTGP Revolution") get their own box art instead of the base game's. No per-game
+-- links: the file name (then the title) is searched, and a result is only taken when its name (or an
+-- alternative name) matches exactly, ignoring case, punctuation and "(USA)" / "[...]" tags, on the
+-- game's platform. IGDB's API needs a (free) Twitch developer login of the user's own (action
+-- "IGDB Login"); it is kept in SAVE_DIR/igdb.ini, never in the plugin.
+local IGDB_API = "https://api.igdb.com/v4/games"
+local IGDB_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
+local IGDB_IMG = "https://images.igdb.com/igdb/image/upload/t_cover_big_2x/"
+local IGDB_INI = "igdb.ini"
+
+-- Saber platform -> IGDB platform id
+local IGDB_PLATFORMS = {
+    pc = 6, ps1 = 7, ps2 = 8, ps3 = 9, psp = 38, dc = 23, gb = 33, gbc = 22, gba = 24, nes = 18,
+    snes = 19, n64 = 4, md = 29, sms = 64, gg = 35, nds = 20, pce = 86, a2600 = 59, gc = 21,
+    wii = 5, ["3ds"] = 37, switch = 130, xbox = 11,
+}
+
+local igdb_token_cache, igdb_token_exp = nil, 0
+local igdb_broken = nil -- login error this session (bad keys...): no more tries until it's fixed
+
+local function igdb_login()
+    local p = abs(IGDB_INI)
+    return Ini_Get(p, "login", "client_id") or "", Ini_Get(p, "login", "client_secret") or ""
+end
+
+local function igdb_mode()
+    if not Http_Post then return nil end -- older Saber
+    local m = Setting("igdb")
+    if m == "Fallback" then return "fallback" end
+    if m == "Off" then return nil end
+    return "first"
+end
+
+local function igdb_ready()
+    local id, secret = igdb_login()
+    return igdb_mode() ~= nil and id ~= "" and secret ~= "" and not igdb_broken
+end
+
+local function igdb_wanted(g)
+    return IGDB_PLATFORMS[g.platform] ~= nil and igdb_ready()
+end
+
+local function igdb_rel(g)
+    return "covers/" .. g.platform .. "/igdb/" .. g.serial:gsub('[<>:"/\\|%?%*]', "_") .. ".jpg"
+end
+
+-- cb(token | nil, err)
+local function igdb_token(cb, fresh)
+    local id, secret = igdb_login()
+    if id == "" or secret == "" then return cb(nil, "no IGDB login (action \"IGDB Login\")") end
+    local now = os.time()
+    if not fresh then
+        if igdb_token_cache and now < igdb_token_exp then return cb(igdb_token_cache) end
+        local t = Ini_Get(abs(IGDB_INI), "token", "access_token")
+        local e = tonumber(Ini_Get(abs(IGDB_INI), "token", "expires") or "")
+        if t and t ~= "" and e and now < e then
+            igdb_token_cache, igdb_token_exp = t, e
+            return cb(t)
+        end
+    end
+    local body = "client_id=" .. url_encode(id) .. "&client_secret=" .. url_encode(secret) .. "&grant_type=client_credentials"
+    Http_Post(IGDB_TOKEN_URL, body, function(ok, reply, status)
+        local j = ok and Json_Decode(reply)
+        if not (j and j.access_token) then
+            local err = "IGDB login failed (" .. (ok and "unexpected reply" or tostring(reply)) .. ")"
+            if status == 400 or status == 403 then
+                err = "IGDB login refused: check the Client ID / Secret (action \"IGDB Login\")"
+                igdb_broken = err
+            end
+            saber.log(err)
+            return cb(nil, err)
+        end
+        igdb_token_cache = j.access_token
+        igdb_token_exp = os.time() + (tonumber(j.expires_in) or 3600) - 300
+        Ini_Set(abs(IGDB_INI), "token", { access_token = igdb_token_cache, expires = tostring(igdb_token_exp) })
+        cb(igdb_token_cache)
+    end)
+end
+
+-- "Mario Kart Wii (USA) [CTGP]" / "The Legend of Zelda: Ocarina of Time" -> "mariokartwii" /
+-- "legendofzeldaocarinaoftime": what two names must share to count as the same game
+local function igdb_norm(s)
+    s = s:lower():gsub("%b()", ""):gsub("%b[]", ""):gsub("&", " and ")
+    s = s:gsub("^%s*the%s+", ""):gsub(",%s*the%s*$", "")
+    return (s:gsub("[^%w]", ""))
+end
+
+-- names to search for: the file name first (mods are usually named after themselves), then the title
+local function igdb_queries(g)
+    local out, seen = {}, {}
+    for _, n in ipairs({ g.file or "", g.title or "" }) do
+        local clean = n:gsub("%b()", ""):gsub("%b[]", ""):gsub("_", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
+        local key = igdb_norm(clean)
+        if key ~= "" and not seen[key] then
+            seen[key] = true
+            out[#out + 1] = clean
+        end
+    end
+    return out
+end
+
+-- The cover image id of the result whose name matches `want` on the game's platform (or with no
+-- platforms listed, as unfinished mod pages sometimes are). nil = no exact match.
+local function igdb_pick(list, plat_id, want)
+    for pass = 1, 2 do
+        for _, e in ipairs(list or {}) do
+            local plats = e.platforms or {}
+            local plat_ok = pass == 2 and #plats == 0
+            for _, p in ipairs(plats) do
+                if p == plat_id then plat_ok = true end
+            end
+            if plat_ok and e.cover and e.cover.image_id then
+                local names = { e.name }
+                for _, a in ipairs(e.alternative_names or {}) do names[#names + 1] = a.name end
+                for _, n in ipairs(names) do
+                    if type(n) == "string" and igdb_norm(n) == want then return e.cover.image_id end
+                end
+            end
+        end
+    end
+end
+
+-- Finds and downloads g's IGDB cover: done(path | nil, why)
+local function igdb_cover(g, done)
+    local queries = igdb_queries(g)
+    local plat_id = IGDB_PLATFORMS[g.platform]
+    local qi, retried = 1, false
+    local function search()
+        local q = queries[qi]
+        if not q then return done(nil, "not on IGDB") end
+        igdb_token(function(token, err)
+            if not token then return done(nil, err) end
+            local id = igdb_login()
+            local body = 'search "' .. q:gsub('["\\]', "") .. '"; fields name,cover.image_id,platforms,alternative_names.name; where cover != null; limit 25;'
+            Http_Post(IGDB_API, body, function(ok, reply, status)
+                if not ok and status == 401 and not retried then -- token revoked / expired early
+                    retried = true
+                    igdb_token_cache, igdb_token_exp = nil, 0
+                    Ini_Set(abs(IGDB_INI), "token", { access_token = "", expires = "0" })
+                    return search()
+                end
+                if not ok then return done(nil, "IGDB: " .. tostring(reply)) end
+                local image = igdb_pick(Json_Decode(reply), plat_id, igdb_norm(q))
+                if not image then
+                    qi = qi + 1
+                    return search()
+                end
+                Http_Download(IGDB_IMG .. image .. ".jpg", abs(igdb_rel(g)), function(got, result)
+                    if got then return done(result) end
+                    done(nil, "IGDB image: " .. tostring(result))
+                end)
+            end, { ["Client-ID"] = id, Authorization = "Bearer " .. token, ["Content-Type"] = "text/plain", Accept = "application/json" })
+        end)
+    end
+    search()
+end
+
+-- Login page: Client ID + Secret typed (pad: on-screen keyboard) or pasted, saved to SAVE_DIR/igdb.ini.
+local function igdb_login_page()
+    local id, secret = igdb_login()
+    local msg, msg_color = nil, "accent"
+    UI_Open(function()
+        UI_Title("IGDB Login", "Lets EasyGameCovers search igdb.com by name (covers for mods and romhacks)")
+        UI_Text("IGDB is free, but its API needs a Twitch developer app of your own:")
+        UI_Text("1. Sign in at dev.twitch.tv/console/apps (your Twitch account needs two-factor authentication on).")
+        UI_Text("2. Register Your Application: any name, OAuth Redirect URL http://localhost, category Application Integration, client type Confidential.")
+        UI_Text("3. Manage it: copy the Client ID, press New Secret, copy the Client Secret, and enter both below.")
+        if UI_Button("igdb_open", "Open the Twitch Developer Console") then Open_Url("https://dev.twitch.tv/console/apps") end
+        id = UI_SearchBar("igdb_id", id, "Client ID")
+        secret = UI_SearchBar("igdb_secret", secret, "Client Secret")
+        if UI_Button("igdb_paste", "Paste Both from the Clipboard (ID, then secret, on separate lines or with a space)") then
+            local a, b = Clipboard():match("(%w+)[%s,;:]+(%w+)")
+            if a then
+                id, secret, msg, msg_color = a, b, "Pasted. Press Save.", "accent"
+            else
+                msg, msg_color = "The clipboard doesn't hold an ID and a secret.", "warn"
+            end
+        end
+        if UI_Button("igdb_save", "Save and Test") then
+            id, secret = id:match("^%s*(.-)%s*$"), secret:match("^%s*(.-)%s*$")
+            Ini_Set(abs(IGDB_INI), "login", { client_id = id, client_secret = secret })
+            Ini_Set(abs(IGDB_INI), "token", { access_token = "", expires = "0" })
+            igdb_token_cache, igdb_token_exp, igdb_broken = nil, 0, nil
+            if id == "" or secret == "" then
+                msg, msg_color = "Login cleared: IGDB is skipped.", "muted"
+            elseif not Online() then
+                msg, msg_color = "Saved. Turn on Online Mode (Settings) to test it.", "accent"
+            else
+                msg, msg_color = "Testing...", "muted"
+                igdb_token(function(token, err)
+                    if token then
+                        msg, msg_color = "Logged in. IGDB covers are on (setting IGDB Covers).", "accent"
+                        for k, why in pairs(failed) do
+                            if why ~= "busy" then failed[k] = nil end -- let missing covers try IGDB
+                        end
+                    else
+                        msg, msg_color = err, "warn"
+                    end
+                end, true)
+            end
+        end
+        if msg then UI_Text(msg, msg_color) end
+        UI_Text("Kept in " .. abs(IGDB_INI) .. " (never inside the plugin).")
+    end)
+end
+
+
+-- the cover to show for g, by the IGDB Covers order (nil = none on disk)
+local function cover_on_disk(g, st)
+    local own = SOURCES[g.platform] and cover_rel(g, st)
+    local ig = IGDB_PLATFORMS[g.platform] and igdb_mode() and igdb_rel(g)
+    local order = igdb_mode() == "first" and { ig, own } or { own, ig }
+    for _, rel in ipairs(order) do
+        if rel and exists(rel) then return rel end
+    end
+end
+
+local function has_source(g)
+    return SOURCES[g.platform] ~= nil or igdb_wanted(g)
+end
+
 local function needs_cover(g, st)
-    return SOURCES[g.platform] and g.serial ~= "" and not exists(cover_rel(g, st))
+    return has_source(g) and g.serial ~= "" and not cover_on_disk(g, st)
+end
+
+-- The usual sources had nothing: IGDB Covers = Fallback (and not tried yet) puts g back in the
+-- queue for an IGDB search. true = requeued.
+local function igdb_fallback(g)
+    if g._igdb or not igdb_wanted(g) then return false end
+    g._igdb_next, g._tried_own, g._try = true, true, nil
+    table.insert(queue, 1, g)
+    return true
 end
 
 -- Works through `queue` one download at a time behind a progress dialog.
@@ -510,7 +742,34 @@ local function run_queue(quiet)
             local g = table.remove(queue, 1)
             current = g
             local plat = g.platform
-            if NAME_LISTS[plat] and not names[plat] and not load_names(plat) then
+            local igdb_now = not g._igdb and igdb_wanted(g)
+                and (igdb_mode() == "first" or g._igdb_next or not SOURCES[plat])
+            if igdb_now and needs_cover(g, st) then
+                g._igdb, g._igdb_next = true, nil
+                igdb_cover(g, function(path, why)
+                    if path then
+                        pending[g.serial] = nil
+                        got = got + 1
+                        Set_Art(g.serial, path)
+                        finished, current = finished + 1, nil
+                        return
+                    end
+                    saber.log("IGDB: no cover for " .. g.serial .. ": " .. tostring(why))
+                    if SOURCES[plat] and not g._tried_own then
+                        table.insert(queue, 1, g) -- on to the usual sources
+                        current = nil
+                        return
+                    end
+                    g._igdb, g._tried_own = nil, nil
+                    pending[g.serial] = nil
+                    failed[g.serial] = tostring(why)
+                    missing[#missing + 1] = g.serial .. " (" .. tostring(why) .. ")"
+                    finished, current = finished + 1, nil
+                end)
+            elseif not SOURCES[plat] then -- IGDB-only platform, IGDB already tried / unavailable
+                pending[g.serial] = nil
+                finished, current = finished + 1, nil
+            elseif NAME_LISTS[plat] and not names[plat] and not load_names(plat) then
                 -- fetch the serial -> name list first; g goes back to the front and is retried after
                 -- (not `current`, so it isn't counted twice)
                 table.insert(queue, 1, g)
@@ -529,7 +788,10 @@ local function run_queue(quiet)
             elseif not needs_cover(g, st) then -- appeared meanwhile (another style, manual copy...)
                 pending[g.serial] = nil
                 finished, current = finished + 1, nil
+            elseif not cover_url(g, st) and igdb_fallback(g) then
+                current = nil
             elseif not cover_url(g, st) then
+                g._igdb = nil
                 pending[g.serial] = nil
                 failed[g.serial] = "not in the name list"
                 missing[#missing + 1] = g.serial .. " (not in the name list)"
@@ -547,6 +809,11 @@ local function run_queue(quiet)
                         return
                     end
                     g._try = nil
+                    if not ok and igdb_fallback(g) then
+                        current = nil
+                        return
+                    end
+                    g._igdb, g._tried_own = nil, nil
                     pending[g.serial] = nil
                     if ok then
                         got = got + 1
@@ -562,7 +829,7 @@ local function run_queue(quiet)
         end
         local total = finished + #queue + (current and 1 or 0)
         if total == 0 then return 1, "Done" end
-        local label = current and (current.title or current.serial)
+        local label = current and ((current._igdb and "IGDB: " or "") .. (current.title or current.serial))
             or waiting and ("Fetching " .. waiting .. " name list...") or "Finishing..."
         return finished / total, label .. "  (" .. finished .. " of " .. total .. ")"
     end, function(cancelled)
@@ -605,18 +872,18 @@ end
 local function refresh_art()
     local st = style()
     for _, g in ipairs(Disc_Games()) do
-        if SOURCES[g.platform] then
-            local rel = cover_rel(g, st)
-            Set_Art(g.serial, exists(rel) and abs(rel) or nil)
+        if SOURCES[g.platform] or IGDB_PLATFORMS[g.platform] then
+            local rel = cover_on_disk(g, st)
+            Set_Art(g.serial, rel and abs(rel) or nil)
         end
     end
 end
 
 return {
     name = "EasyGameCovers",
-    version = "1.5",
+    version = "1.6",
     description = "Downloads box art for inserted PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, Switch and Xbox games and ROMs on inserted drives, " ..
-        "and console icons for the GAMES tab.",
+        "and console icons for the GAMES tab. With an IGDB login it also finds covers by name on igdb.com (mods, romhacks).",
 
     settings = {
         style = { name = "Cover Style", description = "Flat box scans or 3D case renders", type = 'enum', options = { 'Flat', '3D' }, default = 1, order = 1 },
@@ -635,10 +902,26 @@ return {
             default = 1,
             order = 3,
         },
+        igdb = {
+            name = "IGDB Covers",
+            description = "Search igdb.com by the game's name (finds covers for mods and romhacks with their own IGDB page): First = before the usual sources, Fallback = only when they have none. Needs the action \"IGDB Login\"",
+            type = 'enum',
+            options = { 'First', 'Fallback', 'Off' },
+            default = 1,
+            order = 4,
+        },
     },
 
     --actions appear in the plugin menu
     actions = {
+        igdb_login = {
+            name = "IGDB Login",
+            description = "Enter your own free Twitch developer Client ID + Secret so covers can be searched on igdb.com by name",
+            Do = function()
+                if not Http_Post then return "This Saber is too old for IGDB (no Http_Post)" end
+                igdb_login_page()
+            end,
+        },
         current = {
             name = "Download Covers for Current Discs & Drives",
             description = "Every inserted disc and ROM, plus drive games with serial= in saber.ini; retries earlier failures",
@@ -662,8 +945,11 @@ return {
                     if index ~= 2 then return end
                     failed = {}
                     local n = 0
-                    for plat in pairs(SOURCES) do
-                        for _, st in ipairs(STYLES) do
+                    local plats = {}
+                    for plat in pairs(SOURCES) do plats[plat] = true end
+                    for plat in pairs(IGDB_PLATFORMS) do plats[plat] = true end
+                    for plat in pairs(plats) do
+                        for _, st in ipairs({ STYLES[1], STYLES[2], "igdb" }) do
                             local dir = "covers/" .. plat .. "/" .. st
                             for _, f in ipairs(List_Dir(abs(dir))) do
                                 if os.remove(abs(dir .. "/" .. f)) then n = n + 1 end
@@ -691,9 +977,9 @@ return {
 
     -- Game actions menu (X / right-click on a card): fetch or replace this game's cover.
     game_actions = function(game)
-        if not SOURCES[game.platform] or game.serial == "" then return {} end
-        local rel = cover_rel(game, style())
-        local have = exists(rel)
+        if not has_source(game) or game.serial == "" then return {} end
+        local rel = cover_on_disk(game, style())
+        local have = rel ~= nil
         return { {
             name = have and "Re-download Box Art" or "Download Box Art",
             description = "Fetch this game's cover from the web",
@@ -705,6 +991,7 @@ return {
                     Set_Art(game.serial, nil)
                 end
                 failed[game.serial], pending[game.serial] = nil, nil
+                game._igdb, game._igdb_next, game._tried_own, game._try = nil, nil, nil, nil
                 if ensure_covers({ game }, false, true) == 0 then return "No cover source for this game" end
             end,
         } }
@@ -712,9 +999,9 @@ return {
 
     -- Every scan: point Saber at a cover that's already on disk.
     on_game = function(game)
-        if not SOURCES[game.platform] then return end
-        local rel = cover_rel(game, style())
-        if exists(rel) then return { box = abs(rel) } end
+        if not (SOURCES[game.platform] or IGDB_PLATFORMS[game.platform]) then return end
+        local rel = cover_on_disk(game, style())
+        if rel then return { box = abs(rel) } end
     end,
 
     -- On game inserted & detected: if the setting is on, download the relevant cover.
