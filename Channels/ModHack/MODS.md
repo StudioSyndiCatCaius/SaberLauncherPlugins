@@ -188,7 +188,9 @@ console mods are packed work for every site:
   like the disc (found from the site game's `disc_dirs`, or an extracted disc's `files/` folder: Brawl's
   `pf/`, `Race/Course/...`) go to `files/` and are put back at the same place on the disc; loose game
   files (`mr_mario.szs`...) replace the disc's files of the same name. For both, ModHack writes
-  `riivolution/saber.xml`. Dolphin texture packs (`tex1_*.png` / `.dds`) go to `textures/`, which Saber
+  `riivolution/saber.xml`. A site game's `twins` (name patterns) makes the second copy a game loads a
+  file under: Mario Kart Wii reads `<track>_d.szs` in single player, so a track mod that ships only
+  `<track>.szs` gets a `_d` copy. Dolphin texture packs (`tex1_*.png` / `.dds`) go to `textures/`, which Saber
   links into Dolphin's `Load/Textures/<game id>/`. Homebrew Channel mods (a launcher in `apps/` + Gecko
   codes, like Project M) and save files are flagged as not installable.
 - **Cartridge platforms** (`patch`, hard mod): the download's `.ips` / `.bps` patches a game in the

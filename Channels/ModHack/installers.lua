@@ -468,8 +468,28 @@ local function riiv_xml(name, game_code, disc)
 	}, "\r\n")
 end
 
+-- Files a game loads in two copies (site game's `twins`: Lua patterns on a file's name without .szs;
+-- Mario Kart Wii loads <track>_d.szs in single player and <track>.szs otherwise): a download that only
+-- has one gets the other made from it, so the mod shows in every mode.
+local function add_twins(ctx, dir, twins)
+	if not twins or not ctx.is_dir(dir) then return end
+	for _, rel in ipairs(ctx.walk(dir)) do
+		local stem = rel:match("^(.-)%.szs$")
+		local base = stem and stem:match("([^/]+)$")
+		if base and not base:lower():match("_d$") then
+			for _, pat in ipairs(twins) do
+				if base:lower():match(pat) then
+					local twin = dir .. "/" .. stem .. "_d.szs"
+					if not ctx.exists(twin) then ctx.copy(dir .. "/" .. rel, twin) end
+					break
+				end
+			end
+		end
+	end
+end
+
 -- Installs the unpacked download (ctx.files) into the soft mod's folder (ctx.mod_dir).
--- site_game = the site's game entry (ids, disc_dirs).
+-- site_game = the site's game entry (ids, disc_dirs, twins).
 function I.install_riivolution(ctx, name, site_game)
 	-- only XMLs that are Riivolution patches count (a pack may carry other XML files)
 	local paths = {}
@@ -533,6 +553,7 @@ function I.install_riivolution(ctx, name, site_game)
 			ctx.copy(ctx.files .. (r.dir ~= "" and ("/" .. r.dir) or ""), ctx.mod_dir .. "/files")
 			ctx.step()
 		end
+		add_twins(ctx, ctx.mod_dir .. "/files", site_game and site_game.twins)
 		ctx.write(ctx.mod_dir .. "/riivolution/saber.xml", riiv_xml(name, code, true))
 		return
 	end
@@ -560,6 +581,7 @@ function I.install_riivolution(ctx, name, site_game)
 		end
 		ctx.step()
 	end
+	add_twins(ctx, ctx.mod_dir .. "/files", site_game and site_game.twins)
 	ctx.write(ctx.mod_dir .. "/riivolution/saber.xml", riiv_xml(name, code, false))
 end
 

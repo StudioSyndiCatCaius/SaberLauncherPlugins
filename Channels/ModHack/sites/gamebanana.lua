@@ -70,6 +70,9 @@ return {
 				"turned on or off from the game's Mods menu.",
 			image = "https://images.gamebanana.com/img/banners/games/5adf8fd91db24.jpg",
 			disc_dirs = { "Boot", "Demo", "Race", "Scene", "Sound", "rel", "thp" },
+			-- tracks (Race/Course/<name>.szs) are loaded as <name>_d.szs in single player: a mod with only
+			-- one gets the other (installers.lua add_twins); "old_" = retro tracks / battle arenas
+			twins = { "_course$", "^old_", "_battle$" },
 		},
 		{
 			platform = "wii",
