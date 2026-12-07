@@ -4,10 +4,6 @@
 -- GameCube / Wii gets Dolphin's Sys folder in APP/libretro/system/dolphin-emu).
 -- Cores are GPL software by their authors (sources: https://github.com/libretro); never BIOS files.
 -- Needs Online Mode (Settings).
---
--- Console icons for Saber's GAMES tab: links to libretro's retroarch-assets on GitHub, nothing
--- bundled. They download into SAVE_DIR/icons/<set>/ and are handed to Saber with Set_Platform_Icon;
--- a platform whose link stops working simply keeps Saber's own drawing.
 
 local BUILDBOT = "https://buildbot.libretro.com/nightly/windows/x86_64/latest/"
 local CORES_DIR = SABER_DIR .. "/libretro/cores"
@@ -56,100 +52,6 @@ local CORES = {
     { platform = "ps3", system = "PlayStation 3 (experimental)", file = "rpcs3_libretro.dll", experimental = true,
       url = "https://github.com/danprice142/RPCS3-UWP/releases/latest/download/rpcs3_libretro.zip" },
 }
-
--- ---------------------------------------------------------------------------
--- Console icons
-
-local ICON_URL = "https://raw.githubusercontent.com/libretro/retroarch-assets/master/xmb/%s/png/%s.png"
--- Saber platform -> retroarch-assets file name (libretro's system names)
-local ICON_NAMES = {
-    ps1 = "Sony - PlayStation", ps2 = "Sony - PlayStation 2", psp = "Sony - PlayStation Portable",
-    ps3 = "Sony - PlayStation 3", dc = "Sega - Dreamcast",
-    gb = "Nintendo - Game Boy", gbc = "Nintendo - Game Boy Color", gba = "Nintendo - Game Boy Advance",
-    nes = "Nintendo - Nintendo Entertainment System", snes = "Nintendo - Super Nintendo Entertainment System",
-    n64 = "Nintendo - Nintendo 64", nds = "Nintendo - Nintendo DS", ["3ds"] = "Nintendo - Nintendo 3DS",
-    gc = "Nintendo - GameCube", wii = "Nintendo - Wii", switch = "Nintendo - Switch",
-    md = "Sega - Mega Drive - Genesis", sms = "Sega - Master System - Mark III", gg = "Sega - Game Gear",
-    pce = "NEC - PC Engine - TurboGrafx 16", a2600 = "Atari - 2600", xbox = "Microsoft - Xbox",
-}
--- setting option -> retroarch-assets xmb icon set; monochrome icons are white glyphs Saber tints
-local ICON_SETS = { Monochrome = "monochrome", Colour = "systematic" }
-
-local icon_busy, icon_failed = false, {}
-
-local function url_name(s)
-    return (s:gsub("[^%w%-%._~]", function(ch) return string.format("%%%02X", ch:byte()) end))
-end
-
-local function icon_path(set, plat)
-    return SAVE_DIR .. "/icons/" .. set .. "/" .. plat .. ".png"
-end
-
--- the sets to look in for a platform: the chosen one, then monochrome (the colour set has no PS3)
-local function icon_sets(set)
-    if set == "monochrome" then return { set } end
-    return { set, "monochrome" }
-end
-
--- Shows the icons on disk, then (Online Mode on) fetches missing ones one at a time.
--- `retry` forgets this session's failed links.
-local function sync_icons(retry)
-    if not Set_Platform_Icon then return end -- older Saber
-    local set = ICON_SETS[Setting("icons")] -- nil = Off
-    for plat in pairs(ICON_NAMES) do
-        local shown = false
-        for _, s in ipairs(set and icon_sets(set) or {}) do
-            if Exists(icon_path(s, plat)) then
-                Set_Platform_Icon(plat, icon_path(s, plat), s == "monochrome")
-                shown = true
-                break
-            end
-        end
-        if not shown then Set_Platform_Icon(plat, nil) end
-    end
-    if not set or icon_busy or not Online() then return end
-    if retry then icon_failed = {} end
-
-    local queue = {} -- { plat, set } pairs, in fallback order per platform
-    for plat in pairs(ICON_NAMES) do
-        local have = false
-        for _, s in ipairs(icon_sets(set)) do have = have or Exists(icon_path(s, plat)) end
-        if not have then
-            for _, s in ipairs(icon_sets(set)) do
-                if not icon_failed[s .. "/" .. plat] then table.insert(queue, { plat = plat, set = s }) end
-            end
-        end
-    end
-    if #queue == 0 then return end
-    icon_busy = true
-    local got = {}
-    local function next_icon()
-        local job = table.remove(queue, 1)
-        while job and got[job.plat] do job = table.remove(queue, 1) end -- an earlier set worked
-        if not job then
-            icon_busy = false
-            return
-        end
-        local path = icon_path(job.set, job.plat)
-        Make_Dir(SAVE_DIR .. "/icons/" .. job.set)
-        Http_Download(string.format(ICON_URL, job.set, url_name(ICON_NAMES[job.plat])), path .. ".part", function(ok)
-            if ok then
-                os.remove(path)
-                os.rename(path .. ".part", path)
-                got[job.plat] = true
-                Set_Platform_Icon(job.plat, path, job.set == "monochrome")
-            else
-                os.remove(path .. ".part")
-                icon_failed[job.set .. "/" .. job.plat] = true
-            end
-            next_icon()
-        end)
-    end
-    next_icon()
-end
-
--- ---------------------------------------------------------------------------
--- Cores
 
 local busy = false
 local offered = {} -- platforms already offered this session
@@ -257,10 +159,9 @@ end
 
 return {
     name = "RetroarchExtras",
-    version = "1.6",
+    version = "1.7",
     description = "Downloads the libretro cores Saber plays PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, NES to Nintendo DS and 3DS ROMs with. " ..
-        "Cores are open source (GPL) from buildbot.libretro.com. BIOS files are not included: put your own in APP/libretro/system. " ..
-        "Also fetches console icons for the GAMES tab from libretro's retroarch-assets.",
+        "Cores are open source (GPL) from buildbot.libretro.com. BIOS files are not included: put your own in APP/libretro/system.",
 
     settings = {
         offer = {
@@ -269,14 +170,6 @@ return {
             type = "boolean",
             default = true,
             order = 1,
-        },
-        icons = {
-            name = "Console Icons",
-            description = "Console icons for the GAMES tab, downloaded from libretro's retroarch-assets (Off = Saber's own drawings)",
-            type = "enum",
-            options = { "Monochrome", "Colour", "Off" },
-            default = 1,
-            order = 2,
         },
     },
 
@@ -314,24 +207,7 @@ return {
                 choose_core()
             end,
         },
-        icons = {
-            name = "Download Console Icons",
-            description = "Fetch any missing GAMES tab console icons again (Console Icons setting picks the set)",
-            online = true,
-            Do = function()
-                if not Set_Platform_Icon then return "This Saber is too old for console icons" end
-                if not ICON_SETS[Setting("icons")] then return "Console Icons is Off" end
-                if icon_busy then return "Icons are already downloading" end
-                sync_icons(true)
-                return "Checking console icons"
-            end,
-        },
     },
-
-    -- icons: on disk at startup (the first scan), fetched once Online Mode is on, swapped with the setting
-    on_scan = function() sync_icons(false) end,
-    on_online = function(enabled) if enabled then sync_icons(false) end end,
-    on_setting = function(key) if key == "icons" then sync_icons(false) end end,
 
     -- Game actions menu (X / right-click on a card): get or update the core that plays it.
     game_actions = function(game)

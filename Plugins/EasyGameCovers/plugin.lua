@@ -9,6 +9,10 @@
 --   Switch's own home menu) from https://api.nlib.cc, falling back to https://tinfoil.media
 --   Xbox: the XBE's title ID ("MS-004") is looked up in libretro's redump list; box art from
 --   libretro-thumbnails (GitHub)
+-- Console icons for Saber's GAMES tab (Console Icons setting), linked, never bundled:
+--   Consoles: console photos from the Carbon EmulationStation theme (github.com/fabricecaruso/es-theme-carbon)
+--   Flat Consoles / Controllers: libretro's retroarch-assets icons (systematic / monochrome sets)
+--   A link that stops working just leaves Saber's own drawing for that platform.
 -- Covers are downloaded on demand (never bundled) into this plugin's covers/ folder.
 -- Needs Online Mode (Settings) to download; covers already on disk are always shown.
 
@@ -299,6 +303,116 @@ local function cover_url(game, st)
     return SOURCES[game.platform] .. st .. "/" .. game.serial .. ext(game, st)
 end
 
+-- ---------------------------------------------------------------------------
+-- Console icons (GAMES tab): downloaded into SAVE_DIR/icons/<set>/<platform>.png, handed to Saber
+-- with Set_Platform_Icon.
+
+local CARBON = "https://raw.githubusercontent.com/fabricecaruso/es-theme-carbon/master/art/consoles/"
+local RA_ICONS = "https://raw.githubusercontent.com/libretro/retroarch-assets/master/xmb/"
+
+-- Saber platform -> Carbon's file name (every Saber platform, PC too)
+local CARBON_NAMES = {
+    pc = "pc", ps1 = "psx", ps2 = "ps2", psp = "psp", ps3 = "ps3", dc = "dreamcast",
+    gb = "gb", gbc = "gbc", gba = "gba", nes = "nes", snes = "snes", n64 = "n64", nds = "nds",
+    ["3ds"] = "3ds", gc = "gc", wii = "wii", switch = "switch",
+    md = "megadrive", sms = "mastersystem", gg = "gamegear", pce = "pcengine", a2600 = "atari2600", xbox = "xbox",
+}
+-- Saber platform -> libretro system name (retroarch-assets file name); no PC icon there
+local RA_NAMES = {
+    ps1 = "Sony - PlayStation", ps2 = "Sony - PlayStation 2", psp = "Sony - PlayStation Portable",
+    ps3 = "Sony - PlayStation 3", dc = "Sega - Dreamcast", ["3ds"] = "Nintendo - Nintendo 3DS",
+    gc = "Nintendo - GameCube", wii = "Nintendo - Wii", switch = "Nintendo - Switch", xbox = "Microsoft - Xbox",
+}
+for plat, sys in pairs(ROM_SYSTEMS) do RA_NAMES[plat] = sys end
+
+-- url(platform) -> link or nil; tint = a white glyph Saber draws in the platform's colour;
+-- fallback = sets to look in after it (libretro's flat set has no PS3)
+local ICON_SETS = {
+    consoles = { tint = false, fallback = {},
+        url = function(plat) return CARBON_NAMES[plat] and CARBON .. CARBON_NAMES[plat] .. ".png" end },
+    flat = { tint = false, fallback = { "controllers" },
+        url = function(plat) return RA_NAMES[plat] and RA_ICONS .. "systematic/png/" .. url_encode(RA_NAMES[plat]) .. ".png" end },
+    controllers = { tint = true, fallback = {},
+        url = function(plat) return RA_NAMES[plat] and RA_ICONS .. "monochrome/png/" .. url_encode(RA_NAMES[plat]) .. ".png" end },
+}
+local ICON_OPTIONS = { Consoles = "consoles", ["Flat Consoles"] = "flat", Controllers = "controllers" } -- Off = nil
+
+local icon_busy, icon_failed = false, {}
+
+local function icon_rel(set, plat)
+    return "icons/" .. set .. "/" .. plat .. ".png"
+end
+
+-- the chosen set, then its fallbacks
+local function icon_chain(set)
+    local chain = { set }
+    for _, f in ipairs(ICON_SETS[set].fallback) do chain[#chain + 1] = f end
+    return chain
+end
+
+-- Shows the icons on disk, then (Online Mode on) fetches the missing ones, one at a time.
+-- retry = forget this session's failed links (the action).
+local function sync_icons(retry)
+    if not Set_Platform_Icon then return end -- a Saber without plugin icons
+    local set = ICON_OPTIONS[Setting("icons")]
+    for plat in pairs(CARBON_NAMES) do
+        local shown = false
+        for _, s in ipairs(set and icon_chain(set) or {}) do
+            if exists(icon_rel(s, plat)) then
+                Set_Platform_Icon(plat, abs(icon_rel(s, plat)), ICON_SETS[s].tint)
+                shown = true
+                break
+            end
+        end
+        if not shown then Set_Platform_Icon(plat, nil) end
+    end
+    if not set or icon_busy or not Online() then return end
+    if retry then icon_failed = {} end
+
+    local jobs = {} -- { plat, set }, each platform's sets in fallback order
+    for plat in pairs(CARBON_NAMES) do
+        local have = false
+        for _, s in ipairs(icon_chain(set)) do have = have or exists(icon_rel(s, plat)) end
+        if not have then
+            for _, s in ipairs(icon_chain(set)) do
+                if ICON_SETS[s].url(plat) and not icon_failed[s .. "/" .. plat] then
+                    jobs[#jobs + 1] = { plat = plat, set = s }
+                end
+            end
+        end
+    end
+    if #jobs == 0 then return end
+    icon_busy = true
+    local got = {}
+    local function next_icon()
+        local job = table.remove(jobs, 1)
+        while job and got[job.plat] do job = table.remove(jobs, 1) end -- an earlier set had it
+        if not job then
+            icon_busy = false
+            return
+        end
+        local rel = icon_rel(job.set, job.plat)
+        Make_Dir(abs("icons/" .. job.set))
+        Http_Download(ICON_SETS[job.set].url(job.plat), abs(rel) .. ".part", function(ok, result)
+            if ok then
+                os.remove(abs(rel))
+                os.rename(abs(rel) .. ".part", abs(rel))
+                got[job.plat] = true
+                Set_Platform_Icon(job.plat, abs(rel), ICON_SETS[job.set].tint)
+            else
+                os.remove(abs(rel) .. ".part")
+                icon_failed[job.set .. "/" .. job.plat] = true
+                saber.log("no " .. job.set .. " icon for " .. job.plat .. ": " .. tostring(result))
+            end
+            next_icon()
+        end)
+    end
+    next_icon()
+end
+
+-- ---------------------------------------------------------------------------
+-- Covers
+
 -- Per-session state, so automatic checks never fetch twice or retry forever:
 local pending = {} -- serial -> true while queued / downloading
 local failed = {}  -- serial -> reason, after a failed attempt (cleared by the action / Online Mode on)
@@ -426,8 +540,9 @@ end
 
 return {
     name = "EasyGameCovers",
-    version = "1.4",
-    description = "Downloads box art for inserted PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, Switch and Xbox games and ROMs on inserted drives.",
+    version = "1.5",
+    description = "Downloads box art for inserted PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, Switch and Xbox games and ROMs on inserted drives, " ..
+        "and console icons for the GAMES tab.",
 
     settings = {
         style = { name = "Cover Style", description = "Flat box scans or 3D case renders", type = 'enum', options = { 'Flat', '3D' }, default = 1, order = 1 },
@@ -437,6 +552,14 @@ return {
             type = 'boolean',
             default = true,
             order = 2,
+        },
+        icons = {
+            name = "Console Icons",
+            description = "GAMES tab platform icons: console photos (Carbon theme), libretro's flat consoles or controller glyphs, or Off for Saber's own drawings",
+            type = 'enum',
+            options = { 'Consoles', 'Flat Consoles', 'Controllers', 'Off' },
+            default = 1,
+            order = 3,
         },
     },
 
@@ -478,6 +601,18 @@ return {
                 end)
             end,
         },
+        icons = {
+            name = "Download Console Icons",
+            description = "Fetch missing GAMES tab console icons again (the Console Icons setting picks the set)",
+            online = true,
+            Do = function()
+                if not Set_Platform_Icon then return "This Saber is too old for console icons" end
+                if not ICON_OPTIONS[Setting("icons")] then return "Console Icons is Off" end
+                if icon_busy then return "Icons are already downloading" end
+                sync_icons(true)
+                return "Checking console icons"
+            end,
+        },
     },
 
     -- Game actions menu (X / right-click on a card): fetch or replace this game's cover.
@@ -516,6 +651,7 @@ return {
     -- After every scan: catches discs whose insert was missed (Online Mode off at the time,
     -- disc still spinning up, a failed attempt on a previous run...).
     on_scan = function(games)
+        sync_icons(false) -- the first scan also shows the icons already on disk
         if auto_enabled() then ensure_covers(games, true, false) end
     end,
 
@@ -523,12 +659,14 @@ return {
     on_online = function(enabled)
         if enabled then
             failed = {}
+            sync_icons(false)
             if Plugins_GetSetting('EasyGameCovers', 'autodownload') then ensure_covers(Disc_Games(), true, false) end
         end
     end,
 
     on_setting = function(key)
         if key == "style" then refresh_art() end
+        if key == "icons" then sync_icons(false) end
         if auto_enabled() then ensure_covers(Disc_Games(), true, false) end
     end,
 }
