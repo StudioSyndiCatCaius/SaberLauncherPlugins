@@ -1,0 +1,4 @@
+name = "Cover Browser"
+description = "Find box art for your games on libretro, GameTDB, Wikipedia, Steam and GameBanana (mods and romhacks too), save the ones you like and switch between them per game. Install to Device lets you pick which cover a copy takes."
+author = "Saber"
+version = "0.1"
