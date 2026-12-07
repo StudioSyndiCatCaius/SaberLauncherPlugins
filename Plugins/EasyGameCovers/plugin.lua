@@ -5,6 +5,8 @@
 --   falling back to the file name; box art from libretro-thumbnails (GitHub)
 --   GameCube / Wii: by the disc's 6-character game ID from https://www.gametdb.com (flat or 3D,
 --   region picked from the ID); images without an ID (.gcz) by file name from libretro-thumbnails (GitHub)
+--   Switch: by the title ID in the file name ("[0100...]"): the game's eShop icon (square, as on the
+--   Switch's own home menu) from https://api.nlib.cc, falling back to https://tinfoil.media
 -- Covers are downloaded on demand (never bundled) into this plugin's covers/ folder.
 -- Needs Online Mode (Settings) to download; covers already on disk are always shown.
 
@@ -43,7 +45,23 @@ local SOURCES = {
     dc = libretro_boxarts("Sega - Dreamcast"),
     gc = GAMETDB,
     wii = GAMETDB,
+    switch = "https://api.nlib.cc/nx/",
 }
+-- Switch: a second source for icons nlib doesn't have
+local TINFOIL = "https://tinfoil.media/ti/"
+
+-- A Switch update / DLC title ID -> its game's (base) title ID: updates are the base + 0x800, DLC
+-- the base + 0x1000 + n. nil when it isn't a 16-digit title ID.
+local function switch_base_id(tid)
+    tid = tid:upper()
+    if #tid ~= 16 or not tid:match("^%x+$") then return nil end
+    local n = math.tointeger(tonumber(tid, 16))
+    if not n then return nil end
+    local low = n & 0xFFF
+    if low == 0x800 then n = n - 0x800
+    elseif low ~= 0 or (n & 0x1000) ~= 0 then n = (n - 0x1000) & ~0xFFF end
+    return string.format("%016X", n)
+end
 -- GameCube / Wii images without a game ID fall back to libretro's thumbnails, by file name
 local DOLPHIN_NAMED = {
     gc = libretro_boxarts("Nintendo - GameCube"),
@@ -86,11 +104,13 @@ end
 
 -- libretro only has flat covers (png); 3D falls back to flat
 local function style_for(game, st)
+    if game.platform == "switch" then return "default" end -- icons only
     if DOLPHIN_NAMED[game.platform] then return is_game_id(game.serial) and st or "default" end
     return NAME_LISTS[game.platform] and "default" or st
 end
 
 local function ext(game, st)
+    if game.platform == "switch" then return ".jpg" end
     if NAME_LISTS[game.platform] or DOLPHIN_NAMED[game.platform] then return ".png" end
     return st == "3d" and ".png" or ".jpg"
 end
@@ -205,6 +225,11 @@ end
 
 -- nil while the name list isn't loaded, false when the serial isn't known
 local function cover_url(game, st)
+    if game.platform == "switch" then
+        local id = switch_base_id(game.serial)
+        if not id then return false end
+        return { SOURCES.switch .. id .. "/icon/512/512", TINFOIL .. id .. "/512/512/" }
+    end
     if DOLPHIN_NAMED[game.platform] then
         -- best first: libretro's 512x729 scan by redump name, then GameTDB's (160x224 flat,
         -- 176x248 3D) by game ID, region by region
@@ -373,8 +398,8 @@ end
 
 return {
     name = "EasyGameCovers",
-    version = "1.3",
-    description = "Downloads box art for inserted PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, and ROMs on inserted drives.",
+    version = "1.4",
+    description = "Downloads box art for inserted PlayStation, PS2, PSP and Dreamcast discs, GameCube / Wii images, Switch games and ROMs on inserted drives.",
 
     settings = {
         style = { name = "Cover Style", description = "Flat box scans or 3D case renders", type = 'enum', options = { 'Flat', '3D' }, default = 1, order = 1 },

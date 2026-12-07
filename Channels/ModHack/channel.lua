@@ -21,8 +21,16 @@
 --
 -- Installs run as a coroutine resumed once per frame (modkit.lua's K.step() yields), so downloads,
 -- copies and patches never freeze Saber. What ModHack installed is in SAVE_DIR/installed.txt.
+--
+-- SITES (sites/*.lua, MODS.md): mod sites browsed live (GameBanana...). A site script lists the games
+-- it covers (merged into the catalog by platform + ids, or added as new games), and pages / details /
+-- archive contents of their mods; it runs in a coroutine (s.get / s.json wait without freezing). How a
+-- downloaded mod is installed is ModHack's, by platform (installers.lua): Switch mods are found in any
+-- of the usual layouts and installed as soft mods, cartridge hacks patch the ROM as hard mods.
+-- .7z / .rar downloads are unpacked by 7-Zip (if installed; else 7zr.exe on request) or Windows' tar.
 
 local K = dofile(CHANNEL_DIR .. "/modkit.lua")
+local I = dofile(CHANNEL_DIR .. "/installers.lua")
 
 local DEFAULT_SOURCES = { "StudioSyndiCatCaius/SaberLauncherPlugins@main" }
 local ROOT = "Channels/ModHack/mods/"
@@ -33,11 +41,13 @@ local SCRIPTS = SAVE_DIR .. "/scripts"   -- install.lua of installed mods, for R
 local BACKUPS = SAVE_DIR .. "/backups"   -- files a hard mod replaced in place
 local REGISTRY = SAVE_DIR .. "/installed.txt"
 local COPYING = SAVE_DIR .. "/copying.txt" -- a game copy in progress (removed on the next start if left)
+local TOOLS = SAVE_DIR .. "/tools"       -- 7zr.exe, when the player let ModHack fetch it
+local SEVEN_ZR_URL = "https://www.7-zip.org/a/7zr.exe"
 local WORKERS = 4
 
 local PLATFORMS = {
 	pc = "PC", ps1 = "PlayStation", ps2 = "PlayStation 2", ps3 = "PlayStation 3", psp = "PSP",
-	nes = "NES", snes = "Super Nintendo", n64 = "Nintendo 64", gc = "GameCube", wii = "Wii",
+	nes = "NES", snes = "Super Nintendo", n64 = "Nintendo 64", gc = "GameCube", wii = "Wii", switch = "Switch",
 	gb = "Game Boy", gbc = "Game Boy Color", gba = "Game Boy Advance", nds = "Nintendo DS",
 	["3ds"] = "Nintendo 3DS", md = "Mega Drive", sms = "Master System", gg = "Game Gear",
 	dc = "Dreamcast", pce = "PC Engine", a2600 = "Atari 2600",
@@ -64,6 +74,11 @@ local pick = nil      -- the "Install to Game..." popup: { mod, targets, step = 
 local art_cache = {}  -- library game root -> its card art path (false = none)
 local want_focus = nil -- widget id to focus after this frame (page changes)
 local job = nil       -- the running install / remove: { mod, co, phase, frac, title }
+local sites = {}      -- sites/*.lua: { id, name, def }
+local site_mods = {}  -- mod key -> a site mod opened this session
+local browse = nil    -- the site browser page: { src, g, items, page, more, loading, gen, search, typed, sort, cat, cats, subs, open }
+local tasks = {}      -- background coroutines (site calls): { co, done }
+local file_pick = nil -- site mod whose "Which file?" menu is open
 
 local has_library = Library_Games ~= nil
 
@@ -122,6 +137,89 @@ local function wait_for(fn)
 		if v ~= nil then return v end
 		coroutine.yield()
 		K.slice_begin()
+	end
+end
+
+-- An error's message without the "file:line: " in front.
+local function clean_err(err) return (tostring(err):gsub("^[^\n]-%.lua:%d+: ", "")) end
+
+-- Loads a web page / API answer into memory (in a coroutine, waits): the body; raises on failure.
+local function web_get(url, headers)
+	local res = nil
+	Http_Get(url, function(ok, body, code) res = { ok = ok, body = body, code = code } end, headers)
+	res = wait_for(function() return res end)
+	if not res.ok then error("Couldn't load " .. url .. " (" .. tostring(res.code or res.body or "no answer") .. ")", 0) end
+	return res.body
+end
+
+local function web_json(url, headers)
+	local v = Json_Decode(web_get(url, headers))
+	if v == nil then error(url .. " didn't answer with JSON", 0) end
+	return v
+end
+
+-- Downloads a file (in a coroutine, waits; on_progress(frac) while it runs): path; raises on failure.
+local function fetch_file(url, path, on_progress)
+	Make_Dir(K.dir_of(path))
+	local ok, err = Download(url, path)
+	if not ok then error("Couldn't download " .. url .. ": " .. tostring(err), 0) end
+	local st = wait_for(function()
+		local s = Download_Status(path)
+		if on_progress and s and s.total and s.total > 0 then on_progress(s.got / s.total) end
+		if not s or s.state == "done" or s.state == "failed" then return s or false end
+	end)
+	if not st or st.state ~= "done" then error("Couldn't download " .. url .. ": " .. tostring(st and st.error or "cancelled"), 0) end
+	return path
+end
+
+-- One URL query value.
+local function encode(s)
+	return (tostring(s):gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", c:byte()) end))
+end
+
+local ENTITIES = { amp = "&", lt = "<", gt = ">", quot = "\"", apos = "'", nbsp = " ", ndash = "-", mdash = "-",
+	hellip = "...", rsquo = "'", lsquo = "'", rdquo = "\"", ldquo = "\"" }
+
+local function utf8_char(n)
+	local ok, c = pcall(utf8.char, tonumber(n) or 63)
+	return ok and c or "?"
+end
+
+-- A site's HTML text as plain paragraphs ("\n" separated).
+local function html_text(s)
+	s = tostring(s or ""):gsub("\r", "")
+	s = s:gsub("<%s*[bB][rR]%s*/?>", "\n")
+	s = s:gsub("<%s*/%s*[pP]%s*>", "\n\n"):gsub("<%s*/?%s*[hH]%d[^>]*>", "\n\n"):gsub("<%s*/%s*[dD][iI][vV]%s*>", "\n")
+	s = s:gsub("<%s*[lL][iI][^>]*>", "\n- ")
+	s = s:gsub("<[^>]*>", "")
+	s = s:gsub("&#[xX](%x+);", function(h) return utf8_char(tonumber(h, 16)) end)
+	s = s:gsub("&#(%d+);", utf8_char)
+	s = s:gsub("&(%a+);", function(e) return ENTITIES[e:lower()] end)
+	s = s:gsub("\194\160", " "):gsub("[ \t]+", " "):gsub(" *\n *", "\n"):gsub("\n\n\n+", "\n\n")
+	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- What a site script's functions get as `s` (MODS.md, sites).
+local SITE_CTX = {
+	get = web_get, json = web_json, encode = encode, html_text = html_text,
+	log = function(text) saber.log("ModHack site: " .. tostring(text)) end,
+}
+
+-- Runs fn in a coroutine resumed every frame (pump_tasks); done(ok, result_or_error) when it ends.
+local function spawn(fn, done)
+	tasks[#tasks + 1] = { co = coroutine.create(fn), done = done }
+end
+
+local function pump_tasks()
+	for i = #tasks, 1, -1 do
+		local t = tasks[i]
+		K.slice_begin()
+		local ok, res = coroutine.resume(t.co)
+		if not ok or coroutine.status(t.co) == "dead" then
+			table.remove(tasks, i)
+			if not ok then saber.log("ModHack: " .. tostring(res)) end
+			if t.done then t.done(ok, ok and res or clean_err(res)) end
+		end
 	end
 end
 
@@ -219,7 +317,10 @@ end
 local function status(m)
 	if job and job.mod == m then return "busy" end
 	local r = registry[m.key]
-	if m.type == "soft" then
+	if m.src then -- a site mod: installed = installed by ModHack (it picks a free folder name)
+		if not r then return "available" end
+		if m.type == "soft" and not Exists(soft_dir(m)) then return "available" end
+	elseif m.type == "soft" then
 		local here = Exists(soft_dir(m))
 		if here and not r then return "local" end
 		if not here then return "available" end
@@ -243,6 +344,10 @@ local function installed_count(g)
 	for _, m in ipairs(g.mods) do
 		local st = status(m)
 		if st == "installed" or st == "update" then n = n + 1 end
+	end
+	for k in pairs(registry) do -- site mods (site_key)
+		local plat, gid = k:match("^@[^/]+/([^/]+)/([^/]+)/")
+		if plat == g.platform and g.ids[gid] then n = n + 1 end
 	end
 	return n
 end
@@ -338,9 +443,65 @@ local function fetch_meta(src, f, target, kind)
 	end)
 end
 
+-- sites/*.lua (MODS.md, sites): each returns { name, games, list, details [, categories, contents, sorts] }.
+local function load_sites()
+	sites = {}
+	local dir = CHANNEL_DIR .. "/sites"
+	local names = List_Dir(dir) or {}
+	table.sort(names)
+	for _, name in ipairs(names) do
+		if K.ext_of(name) == "lua" and not name:match("^[_%.]") then
+			local fn, err = loadfile(dir .. "/" .. name)
+			local ok, def = false, err
+			if fn then ok, def = pcall(fn) end
+			if ok and type(def) == "table" and type(def.list) == "function" and type(def.details) == "function" then
+				sites[#sites + 1] = { id = K.stem_of(name):lower(), name = def.name or K.stem_of(name), def = def }
+			else
+				saber.log("ModHack: sites/" .. name .. ": " .. (ok and "must return a table with list() and details()" or clean_err(def)))
+			end
+		end
+	end
+end
+
+-- Puts each site's games into the catalog: on the catalog game with the same platform and an id in
+-- common (or the same name), else as a new game. g.sites = { {site, game = the site's entry} }.
+local function attach_sites()
+	for _, site in ipairs(sites) do
+		for _, sg in ipairs(type(site.def.games) == "table" and site.def.games or {}) do
+			local plat = tostring(sg.platform or ""):lower()
+			local ids = {}
+			for _, id in ipairs(sg.ids or {}) do ids[tostring(id):lower()] = true end
+			local g = nil
+			for _, have in ipairs(games) do
+				if have.platform == plat then
+					for id in pairs(ids) do if have.ids[id] then g = have end end
+					if not g and sg.name and have.name:lower() == tostring(sg.name):lower() then g = have end
+				end
+				if g then break end
+			end
+			if not g and plat ~= "" and sg.name then
+				local folder = K.clean_name(sg.name)
+				g = { key = plat .. "/" .. folder, platform = plat, folder = folder, name = sg.name, description = "",
+					ids = {}, mods = {}, files = {} }
+				games[#games + 1] = g
+			end
+			if g then
+				for id in pairs(ids) do g.ids[id] = true end
+				if g.description == "" and sg.description then g.description = sg.description end
+				g.art = g.art or sg.image
+				g.sites = g.sites or {}
+				local have = false
+				for _, x in ipairs(g.sites) do if x.site == site and x.game == sg then have = true end end
+				if not have then g.sites[#g.sites + 1] = { site = site, game = sg } end
+			end
+		end
+	end
+end
+
 function loading_done()
 	pending = pending - 1
 	if pending > 0 then return end
+	attach_sites()
 	table.sort(games, function(a, b) return a.name:lower() < b.name:lower() end)
 	for _, g in ipairs(games) do
 		table.sort(g.mods, function(a, b) return a.name:lower() < b.name:lower() end)
@@ -460,6 +621,7 @@ end
 local function refresh()
 	if state == "loading" then return end
 	games, mods_by, message, game_page, mod_page = {}, {}, nil, nil, nil
+	browse, site_mods = nil, {}
 	state = "loading"
 	pending = pending + 1 -- held until every source has been started
 	for _, src in ipairs(load_sources()) do fetch_source(src) end
@@ -584,6 +746,123 @@ end
 -- ---------------------------------------------------------------------------
 -- install / remove
 
+-- Asks the player (in a coroutine, waits): the picked option's index, nil if dismissed.
+local function ask_player(text, options)
+	local answer = false
+	Dialog_Info(text, options or { "OK" }, function(i) answer = i or 0 end)
+	local i = wait_for(function() return answer or nil end)
+	return i ~= 0 and i or nil
+end
+
+-- A list to pick from (in a coroutine, waits): items = { {name, description} | "name" ... } -> index | nil.
+local function choose_player(text, items)
+	local answer = false
+	local list = {}
+	for i, it in ipairs(items) do
+		local t = type(it) == "table" and it or { name = tostring(it) }
+		list[i] = { name = tostring(t.name or t[1] or i), description = t.description, Do = function() answer = i end }
+	end
+	Dialog_Menu(text, list, function() answer = 0 end)
+	local i = wait_for(function() return answer or nil end)
+	return i ~= 0 and i or nil
+end
+
+-- Waits (in a coroutine) for a program started with Saber's Run: its exit code.
+local function run_wait(exe, args)
+	local id, err = Run(exe, args)
+	if not id then error(tostring(err), 0) end
+	return wait_for(function()
+		local s = Run_Status(id)
+		if s ~= "running" then return tonumber(s) or -1 end
+	end)
+end
+
+local function win_path(p) return (p:gsub("/", "\\")) end
+
+-- 7-Zip's 7z.exe (installed, or as a Saber app), else the 7zr.exe ModHack fetched (.7z only).
+local function find_7zip(for_rar)
+	local cands = {}
+	for _, v in ipairs({ "ProgramW6432", "ProgramFiles", "ProgramFiles(x86)" }) do
+		local d = os.getenv(v)
+		if d then cands[#cands + 1] = d .. "\\7-Zip\\7z.exe" end
+	end
+	cands[#cands + 1] = SABER_DIR .. "/apps/7-Zip/7z.exe"
+	if not for_rar then cands[#cands + 1] = TOOLS .. "/7zr.exe" end
+	for _, c in ipairs(cands) do if Exists(c) then return c end end
+	return nil
+end
+
+-- Unpacks a downloaded archive into dest (in a coroutine): .zip with Saber's Unzip; .7z / .rar with
+-- 7-Zip, Windows' own tar.exe (.rar), or 7zr.exe, which ModHack offers to fetch from 7-zip.org.
+-- Anything else is copied in as it is. -> true when it was an archive.
+local function unpack(archive, dest)
+	local ext = K.ext_of(archive)
+	Make_Dir(dest)
+	if ext == "zip" then
+		local ok, err = Unzip(archive, dest)
+		if not ok then error("Couldn't unpack " .. K.base_of(archive) .. ": " .. tostring(err), 0) end
+		return true
+	end
+	if ext ~= "7z" and ext ~= "rar" then
+		K.copy_file(archive, dest .. "/" .. K.base_of(archive))
+		return false
+	end
+	if not Run then error("Unpacking a ." .. ext .. " needs a newer Saber (Run). Update Saber and try again.", 0) end
+	local exe = find_7zip(ext == "rar")
+	if not exe and ext == "rar" then
+		local tar = (os.getenv("SystemRoot") or "C:\\Windows") .. "\\System32\\tar.exe"
+		if Exists(tar) then
+			local code = run_wait(tar, '-xf "' .. win_path(archive) .. '" -C "' .. win_path(dest) .. '"')
+			if code == 0 then return true end
+			error("Windows couldn't unpack " .. K.base_of(archive) .. " (tar.exe exit " .. code .. "). Install 7-Zip " ..
+				"(7-zip.org) and try again: ModHack uses it when it's there.", 0)
+		end
+		error(K.base_of(archive) .. " is a .rar: install 7-Zip (7-zip.org) and try again.", 0)
+	end
+	if not exe then
+		local i = ask_player(K.base_of(archive) .. " is a .7z archive. To open it, ModHack needs 7-Zip's small unpacker " ..
+			"(7zr.exe, about 600 KB, from 7-zip.org). Download it now? It's kept in ModHack's data folder.",
+			{ "Download 7zr.exe", "Cancel" })
+		if i ~= 1 then error("cancelled", 0) end
+		if job then job.phase, job.frac = "Downloading 7zr.exe...", -1 end
+		fetch_file(SEVEN_ZR_URL, TOOLS .. "/7zr.exe")
+		exe = TOOLS .. "/7zr.exe"
+	end
+	-- 7-Zip: 0 = fine, 1 = warnings (some file skipped), 2+ = failed
+	local code = run_wait(exe, 'x -y -bd "-o' .. win_path(dest) .. '" "' .. win_path(archive) .. '"')
+	if code > 1 then error("Couldn't unpack " .. K.base_of(archive) .. " (7-Zip exit " .. code .. ")", 0) end
+	return true
+end
+
+-- A site soft mod's mod.ini and thumbnail (what Saber's Mods menu shows), next to its romfs / exefs.
+local function site_mod_files(m, dir)
+	local lines = { "; Installed by ModHack from " .. m.src.site.name, "name=" .. m.name }
+	if m.author ~= "" then lines[#lines + 1] = "author=" .. m.author end
+	if m.version ~= "" then lines[#lines + 1] = "version=" .. m.version end
+	local n = 0
+	for line in ((m.description ~= "" and m.description or m.summary or "") .. "\n"):gmatch("(.-)\n") do
+		local p = line:gsub("%s+", " "):match("^%s*(.-)%s*$")
+		if p ~= "" and n < 4 then
+			if #p > 500 then p = p:sub(1, 497):gsub("[\128-\255]*$", "") .. "..." end
+			lines[#lines + 1] = "description=" .. p
+			n = n + 1
+		end
+	end
+	if m.homepage then
+		lines[#lines + 1] = "description=From " .. m.src.site.name .. ": " .. m.homepage
+		lines[#lines + 1] = "homepage=" .. m.homepage
+	end
+	K.write(dir .. "/mod.ini", table.concat(lines, "\r\n") .. "\r\n")
+	local pic = m.images and m.images[1] or m.art
+	if pic and pic:match("^https?://") then
+		local ext = K.ext_of((pic:gsub("[?#].*$", "")))
+		if not IMAGE_EXTS[ext] then ext = "jpg" end
+		if job then job.phase, job.frac = "Thumbnail...", -1 end
+		local ok, err = pcall(fetch_file, pic, dir .. "/thumbnail." .. ext)
+		if not ok then saber.log("ModHack: no thumbnail for " .. m.key .. ": " .. tostring(err)) end
+	end
+end
+
 -- The table install.lua gets (MODS.md documents it).
 local function make_ctx(m, stage, target, extra)
 	local ctx = {
@@ -638,37 +917,17 @@ local function make_ctx(m, stage, target, extra)
 		return true
 	end
 	-- Downloads another file (waits for it).
-	ctx.fetch = function(url, path)
-		local ok, err = Download(url, path)
-		if not ok then error("Couldn't download " .. url .. ": " .. tostring(err)) end
-		local st = wait_for(function()
-			local s = Download_Status(path)
-			if not s or s.state == "done" or s.state == "failed" then return s or false end
-		end)
-		if not st or st.state ~= "done" then error("Couldn't download " .. url .. ": " .. tostring(st and st.error or "cancelled")) end
-		return path
-	end
-	-- Asks the player (waits for the answer): returns the picked option's index, nil if dismissed.
-	ctx.ask = function(text, options)
-		local answer = false
-		Dialog_Info(text, options or { "OK" }, function(i) answer = i or 0 end)
-		local i = wait_for(function() return answer or nil end)
-		return i ~= 0 and i or nil
-	end
+	ctx.fetch = function(url, path) return fetch_file(url, path) end
+	-- Asks the player (waits for the answer): the picked option's index, nil if dismissed.
+	ctx.ask = ask_player
+	-- A list to pick from (waits): items = { {name, description} ... } -> index, nil if dismissed.
+	ctx.choose = choose_player
+	-- Unpacks a .zip / .7z / .rar into dest (waits).
+	ctx.unpack = function(archive, dest) return unpack(archive, dest) end
 	-- Loads a web page / API answer into memory (waits): returns the body, raises on failure.
-	ctx.get = function(url, headers)
-		local res = nil
-		Http_Get(url, function(ok, body, code) res = { ok = ok, body = body, code = code } end, headers)
-		res = wait_for(function() return res end)
-		if not res.ok then error("Couldn't load " .. url .. " (" .. tostring(res.code or res.body or "no answer") .. ")") end
-		return res.body
-	end
+	ctx.get = web_get
 	-- ctx.get + Json_Decode.
-	ctx.json = function(url, headers)
-		local v = Json_Decode(ctx.get(url, headers))
-		if v == nil then error(url .. " didn't answer with JSON") end
-		return v
-	end
+	ctx.json = web_json
 	-- A GitHub release's asset whose name matches a Lua pattern: {url, name, size, tag}, or nil, err
 	-- (doesn't raise, so a script can fall back to a pinned URL). tag = nil: the latest release.
 	ctx.github_release = function(repo, pattern, tag)
@@ -725,7 +984,14 @@ local function default_hard(m, ctx)
 	local list = ctx.patches(ctx.files)
 	if #list == 0 then list = ctx.patches(ctx.repo) end
 	if #list == 0 then error("no .ips / .bps patch found in the mod") end
-	if #list > 1 then error("the mod has " .. #list .. " patches; it needs an install.lua to pick one") end
+	if #list > 1 then -- several versions of the hack (regions, options): the player picks
+		table.sort(list)
+		local items = {}
+		for i, p in ipairs(list) do items[i] = { name = K.base_of(p), description = human_size(K.size(p)) } end
+		local i = ctx.choose(m.name .. " has " .. #list .. " patches. Which one?", items)
+		if not i then error("cancelled") end
+		list = { list[i] }
+	end
 	if m.crc and g.crc and g.crc ~= "" and g.crc:lower() ~= m.crc then
 		local i = ctx.ask(m.name .. " was made for a different dump of " .. m.game.name .. " (CRC32 " .. m.crc ..
 			", yours is " .. g.crc:lower() .. "). Patching it will probably break the game.", { "Patch anyway", "Cancel" })
@@ -788,14 +1054,9 @@ local function install_job(m, target, plan)
 				if not s or s.state == "done" or s.state == "failed" then return s or false end
 			end)
 			if not st or st.state ~= "done" then error("The download failed: " .. tostring(st and st.error or "cancelled")) end
-			if K.ext_of(download) == "zip" then
-				job.phase, job.frac = "Unpacking...", -1
-				coroutine.yield()
-				local z_ok, z_err = Unzip(download, stage .. "/files")
-				if not z_ok then error("Couldn't unpack " .. K.base_of(download) .. ": " .. tostring(z_err)) end
-			else
-				K.copy_file(download, stage .. "/files/" .. K.base_of(download))
-			end
+			job.phase, job.frac = "Unpacking...", -1
+			coroutine.yield()
+			unpack(download, stage .. "/files")
 		end
 
 		-- 3. the copy of the game
@@ -806,7 +1067,7 @@ local function install_job(m, target, plan)
 		end
 
 		-- 4. install
-		local script = load_script(stage .. "/repo/install.lua")
+		local script = load_script(stage .. "/repo/install.lua") or m.installer -- a site mod's: installers.lua
 		local ctx = make_ctx(m, stage, target, { download = download, is_copy = made_copy ~= nil })
 		local made_dir = false
 		if m.type == "soft" then
@@ -837,6 +1098,7 @@ local function install_job(m, target, plan)
 			elseif download then
 				K.copy(ctx.files, ctx.mod_dir)
 			end
+			if m.src then site_mod_files(m, ctx.mod_dir) end
 		else
 			job.phase, job.frac = "Installing...", -1
 			K.remove(BACKUPS .. "/" .. safe(m.key))
@@ -844,7 +1106,7 @@ local function install_job(m, target, plan)
 			save_backups(m, ctx)
 		end
 
-		if script then K.copy_file(stage .. "/repo/install.lua", SCRIPTS .. "/" .. safe(m.key) .. ".lua") end
+		if Exists(stage .. "/repo/install.lua") then K.copy_file(stage .. "/repo/install.lua", SCRIPTS .. "/" .. safe(m.key) .. ".lua") end
 		local old = registry[m.key]
 		registry[m.key] = {
 			sig = m.sig, type = m.type, copy = made_copy and "1" or "",
@@ -975,14 +1237,10 @@ local function close_picker()
 	pick = nil
 end
 
-local function install(m)
-	if busy() then return end
-	if not Online() then
-		Dialog_Info("Turn on Online Mode (Settings) to download mods.", { "OK" })
-		return
-	end
-	if status(m) == "local" then return end
-	if m.type == "soft" then return start_job(m, install_job, nil, nil) end
+local install_site -- site mods (below)
+
+-- A hard mod: pick the library game to install it to (Install to Game... popup).
+local function install_to_library(m)
 	if not has_library then
 		Dialog_Info("Hard mods need a newer Saber (Library_Games). Update Saber and try again.", { "OK" })
 		return
@@ -994,6 +1252,18 @@ local function install(m)
 	else
 		open_picker(m, targets)
 	end
+end
+
+local function install(m)
+	if busy() then return end
+	if not Online() then
+		Dialog_Info("Turn on Online Mode (Settings) to download mods.", { "OK" })
+		return
+	end
+	if m.src then return install_site(m) end
+	if status(m) == "local" then return end
+	if m.type == "soft" then return start_job(m, install_job, nil, nil) end
+	install_to_library(m)
 end
 
 local function remove(m)
@@ -1029,21 +1299,213 @@ local function remove(m)
 	end
 end
 
+-- ---------------------------------------------------------------------------
+-- site mods (sites/*.lua): shaped like catalog mods, plus src = {site, game}, id, downloads, check
+
+-- installed.txt key of a site mod: "@<site>/<platform>/<the site game's first id>/<mod id>", so it
+-- doesn't depend on the catalog folder the game is merged into.
+local function site_key(src, g, id)
+	local gid = tostring(src.game.ids and src.game.ids[1] or g.folder):lower()
+	return "@" .. src.site.id .. "/" .. g.platform .. "/" .. gid .. "/" .. tostring(id)
+end
+
+-- The mod of a site's list item (one object per mod per session; details fill it in).
+local function site_mod(src, g, it)
+	local key = site_key(src, g, it.id)
+	if site_mods[key] then return site_mods[key] end
+	local method = I.method(g.platform, src.game)
+	local name = tostring(it.name or it.id)
+	local m = { key = key, game = g, src = src, id = it.id, name = name, folder = K.clean_name(name),
+		author = it.author or "", version = it.version or "", description = "", category = it.category,
+		type = I.TYPE[method] or "soft", method = method, files = {}, size = 0, sig = "", art = it.image,
+		homepage = it.url, meta = { ini = {}, script = {} }, downloads = {}, checks = {} }
+	if m.folder == "" then m.folder = tostring(it.id) end
+	if method == "layeredfs" then
+		m.installer = { install = function(ctx) I.install_layeredfs(ctx, m.name, src.game.romfs_dirs) end }
+	end
+	site_mods[key] = m
+	return m
+end
+
+-- What a download holds (site's contents(), when it has one): m.checks[file] = I.check(...) result.
+local function check_file(m, f)
+	local def = m.src.site.def
+	if not f or m.checks[f] ~= nil or not def.contents or not m.method then return end
+	m.checks[f] = false -- loading
+	spawn(function() return def.contents(SITE_CTX, m.src.game, f) end, function(ok, paths)
+		if ok and type(paths) == "table" and #paths > 0 then
+			m.checks[f] = I.check(m.method, paths, m.src.game.romfs_dirs)
+		else
+			m.checks[f] = nil
+			if not ok then saber.log("ModHack: contents of " .. tostring(f.name) .. ": " .. tostring(paths)) end
+		end
+	end)
+end
+
+local function load_details(m)
+	if m.details == "loading" or m.details == "done" then return end
+	if not Online() then
+		m.details, m.details_err = "failed", "Turn on Online Mode (Settings) to see this mod."
+		return
+	end
+	m.details = "loading"
+	spawn(function() return m.src.site.def.details(SITE_CTX, m.src.game, m.id) end, function(ok, d)
+		if not ok or type(d) ~= "table" then
+			m.details, m.details_err = "failed", tostring(d)
+			return
+		end
+		m.details = "done"
+		if not registry[m.key] then m.name = d.name or m.name end
+		m.author, m.version = d.author or m.author, d.version or m.version
+		m.description, m.summary = d.description or "", d.summary
+		m.category = d.category or m.category
+		m.images = type(d.images) == "table" and d.images or {}
+		m.homepage = d.homepage or m.homepage
+		m.downloads = type(d.files) == "table" and d.files or {}
+		m.updated = d.updated
+		-- the newest download is the mod's version: a newer one later shows the mod as Update
+		local f = m.downloads[1]
+		m.sig = f and ("file:" .. tostring(f.id or f.url)) or ""
+		m.dl_size = f and f.size
+		check_file(m, f)
+	end)
+end
+
+-- Installs one download of a site mod.
+local function install_site_file(m, f)
+	if busy() then return end
+	m.url, m.file, m.dl_size = f.url, f.name, f.size
+	if m.type == "hard" then return install_to_library(m) end
+	if not registry[m.key] then -- a folder of its own in APP/mods/<platform>/<Game>/
+		local base = K.clean_name(m.name)
+		if base == "" then base = tostring(m.id) end
+		local dir, folder, n = soft_game_dir(m.game), base, 1
+		while Exists(dir .. "/" .. folder) do
+			n = n + 1
+			folder = base .. " (" .. n .. ")"
+		end
+		m.folder = folder
+	end
+	start_job(m, install_job, nil, nil)
+end
+
+-- A download picked: warns first when its contents check failed or the site flagged it.
+local function confirm_site_file(m, f)
+	local c = m.checks[f]
+	local site = m.src.site.name
+	if f.flagged then
+		Dialog_Info(site .. "'s virus scan says \"" .. tostring(f.flagged) .. "\" for " .. f.name .. ". Install it anyway?",
+			{ "Install anyway", "Cancel" }, function(i) if i == 1 then install_site_file(m, f) end end)
+	elseif c and not c.ok then
+		local opts = { "Try anyway", "Cancel" }
+		if m.homepage then table.insert(opts, 2, "Open web page") end
+		Dialog_Info(f.name .. ": " .. c.text .. ", so ModHack probably can't install it by itself. " ..
+			"Its web page may explain another way.", opts, function(i)
+			if i == 1 then install_site_file(m, f) end
+			if i == 2 and m.homepage then Open_Url(m.homepage) end
+		end)
+	else
+		install_site_file(m, f)
+	end
+end
+
+function install_site(m)
+	if not m.method then
+		Dialog_Info("ModHack doesn't know how to install " .. platform_name(m.game.platform) .. " mods from " ..
+			m.src.site.name .. " yet.", { "OK" })
+		return
+	end
+	if m.details ~= "done" then
+		load_details(m)
+		say(m.details == "failed" and tostring(m.details_err) or ("Still loading " .. m.name .. "..."))
+		return
+	end
+	if #m.downloads == 0 then
+		Dialog_Info(m.name .. " has no download on " .. m.src.site.name .. ": it's hosted somewhere else. Open its page?",
+			{ "Open web page", "Cancel" }, function(i) if i == 1 and m.homepage then Open_Url(m.homepage) end end)
+		return
+	end
+	if #m.downloads == 1 then return confirm_site_file(m, m.downloads[1]) end
+	file_pick = m
+	Gui_Open("files")
+end
+
+-- ---------------------------------------------------------------------------
+-- site browser
+
+local function browse_fetch(reset)
+	local b = browse
+	if not b then return end
+	if reset then
+		b.gen = b.gen + 1
+		b.items, b.page, b.more, b.total, b.err, b.loading = {}, 0, true, nil, nil, false
+		Gui_Select("b_grid", 1)
+	end
+	if b.loading or not b.more then return end
+	if not Online() then
+		b.err, b.more = "Turn on Online Mode (Settings) to browse " .. b.src.site.name .. ".", false
+		return
+	end
+	b.loading = true
+	local gen, page = b.gen, b.page + 1
+	local def = b.src.site.def
+	local sort = type(def.sorts) == "table" and def.sorts[b.sort] or nil
+	local q = { page = page, search = b.search, category = b.cat, sort = sort and sort.id }
+	spawn(function() return def.list(SITE_CTX, b.src.game, q) end, function(ok, res)
+		if b.gen ~= gen then return end
+		b.loading = false
+		if not ok or type(res) ~= "table" then
+			b.err, b.more = tostring(res), false
+			return
+		end
+		local items = type(res.items) == "table" and res.items or {}
+		for _, it in ipairs(items) do b.items[#b.items + 1] = it end
+		b.page, b.total = page, tonumber(res.total) or b.total
+		b.more = (res.more and #items > 0) and true or false
+	end)
+end
+
+-- Categories (parent = nil: the top ones) into b.cats[parent or "top"].
+local function browse_cats(parent)
+	local b = browse
+	local def = b.src.site.def
+	local key = parent or "top"
+	if not def.categories or b.cats[key] or not Online() then return end
+	b.cats[key] = "loading"
+	spawn(function() return def.categories(SITE_CTX, b.src.game, parent) end, function(ok, list)
+		b.cats[key] = (ok and type(list) == "table") and list or {}
+	end)
+end
+
+local function open_browse(g, i)
+	browse = { src = g.sites[i], src_i = i, g = g, items = {}, page = 0, more = true, gen = 0, search = "", typed = "",
+		sort = 1, cats = {}, focus_grid = true }
+	mod_page = nil
+	want_focus = "b_cats" -- the grid takes it once the first page is in (browse_view)
+	browse_fetch(true)
+	browse_cats(nil)
+end
+
 local function open_game(g)
-	game_page, mod_page = g, nil
-	want_focus = "mods_" .. g.key
+	game_page, mod_page, browse = g, nil, nil
+	want_focus = (#g.mods == 0 and g.sites) and "site_1" or ("mods_" .. g.key)
 end
 
 local function open_mod(m)
 	mod_page = m
 	want_focus = "act_main"
+	if m.src then load_details(m) end
 end
 
 local function go_back()
 	if pick then return close_picker() end
 	if mod_page then
 		mod_page = nil
-		want_focus = game_page and ("mods_" .. game_page.key) or (tab == 3 and "installed" or "games")
+		if browse then want_focus = "b_grid"
+		else want_focus = game_page and ("mods_" .. game_page.key) or (tab == 3 and "installed" or "games") end
+	elseif browse then
+		want_focus = "site_" .. browse.src_i
+		browse = nil
 	elseif game_page then
 		game_page = nil
 		want_focus = "games"
@@ -1248,6 +1710,20 @@ local function tile_h(w, cols, gap) return ((w - gap * (cols - 1)) / cols - 14) 
 -- ---------------------------------------------------------------------------
 -- pages
 
+-- A row of a left filter column (platforms, a site's categories); depth > 0 = a subcategory.
+local function side_row(rr, st, text, count, on, depth)
+	depth = depth or 0
+	local active = st.selected and st.focused
+	if active then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Mix("panel", "accent", 0.3), 10)
+	elseif st.hovered then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Alpha("text", 14), 10) end
+	local x = rr.x + 20 + depth * 18
+	local size = depth > 0 and 17 or 19
+	if on then Draw_Rect(x - 16, rr.y + 13, 4, rr.h - 26, "accent", 2) end
+	Draw_Text_Fit(text, x, rr.y + (rr.h - size) / 2, rr.x + rr.w - x - 56, size, on and "text" or "muted")
+	if count then Draw_Text(tostring(count), rr.x + rr.w - 16, rr.y + (rr.h - 15) / 2, 15, "muted", "right") end
+	if active then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2, 10) end
+end
+
 local TABS = { "MY GAMES", "ALL GAMES", "INSTALLED" }
 
 local function header(r)
@@ -1257,7 +1733,7 @@ local function header(r)
 	local info, mid = Gui_Cut(rest, "right", 260, 20)
 	local sel, changed = Gui_Tabs("tabs", mid, TABS, tab)
 	if changed then
-		tab, game_page, mod_page = sel, nil, nil
+		tab, game_page, mod_page, browse = sel, nil, nil, nil
 		if pick then close_picker() end
 		want_focus = tab == 3 and "installed" or "games"
 	end
@@ -1292,9 +1768,24 @@ local function platform_rows(list_for)
 	return rows
 end
 
+-- The mod of an installed.txt key: a catalog mod, or a site mod (site_key).
+local function installed_mod(key, r)
+	if mods_by[key] or site_mods[key] then return mods_by[key] or site_mods[key] end
+	local sid, plat, gid, id = key:match("^@([^/]+)/([^/]+)/([^/]+)/([^/]+)$")
+	if not sid then return nil end
+	for _, g in ipairs(games) do
+		if g.platform == plat and g.ids[gid] then
+			for _, src in ipairs(g.sites or {}) do
+				if src.site.id == sid then return site_mod(src, g, { id = tonumber(id) or id, name = r.name }) end
+			end
+		end
+	end
+	return nil
+end
+
 local function installed_list()
 	local out = {}
-	for key, r in pairs(registry) do out[#out + 1] = { key = key, r = r, m = mods_by[key] } end
+	for key, r in pairs(registry) do out[#out + 1] = { key = key, r = r, m = installed_mod(key, r) } end
 	table.sort(out, function(a, b) return (a.r.name or a.key):lower() < (b.r.name or b.key):lower() end)
 	return out
 end
@@ -1333,13 +1824,7 @@ local function list_page(body)
 	Gui_Group("platforms", { trap = "y" })
 	local sp = Gui_List("platforms", Gui_Inset(side, 10), #rows, 50, function(i, rr, st)
 		local row = rows[i]
-		local active = st.selected and st.focused
-		if active then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Mix("panel", "accent", 0.3), 10)
-		elseif st.hovered then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Alpha("text", 14), 10) end
-		if row.on then Draw_Rect(rr.x + 4, rr.y + 13, 4, rr.h - 26, "accent", 2) end
-		Draw_Text_Fit(row.text, rr.x + 20, rr.y + (rr.h - 19) / 2, rr.w - 76, 19, row.on and "text" or "muted")
-		Draw_Text(tostring(row.count), rr.x + rr.w - 16, rr.y + (rr.h - 15) / 2, 15, "muted", "right")
-		if active then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2, 10) end
+		side_row(rr, st, row.text, row.count, row.on)
 	end)
 	Gui_Group_End()
 	if sp then platform = rows[sp].id end
@@ -1380,7 +1865,9 @@ local function list_page(body)
 		local g = list[i]
 		local n = installed_count(g)
 		local t = { title = g.name, image = g.art }
-		t.sub = platform_name(g.platform) .. "  ·  " .. #g.mods .. (#g.mods == 1 and " mod" or " mods")
+		t.sub = platform_name(g.platform)
+		if #g.mods > 0 or not g.sites then t.sub = t.sub .. "  ·  " .. #g.mods .. (#g.mods == 1 and " mod" or " mods") end
+		for _, src in ipairs(g.sites or {}) do t.sub = t.sub .. "  ·  " .. src.site.name end
 		if n > 0 then t.badge = n .. " installed" elseif tab ~= 1 and #owned(g) > 0 then t.badge = "In library" end
 		return t
 	end)
@@ -1434,10 +1921,161 @@ local function game_view(body)
 		Gui_Label(col:next(lines * 24), about, { size = 17, color = "muted", wrap = true })
 		col:skip(8)
 	end
+	-- mod sites (sites/*.lua) that cover this game
+	local srcs = g.sites or {}
+	if #srcs > 0 then
+		local cells = Gui_Split(col:next(64), "h", math.max(2, #srcs), 12)
+		for i, src in ipairs(srcs) do
+			if cells[i] and accent_button("site_" .. i, cells[i], "Browse " .. src.site.name, { size = 20 }) then open_browse(g, i) end
+		end
+		col:skip(10)
+	end
+	if #g.mods == 0 and #srcs > 0 then return end
 	local label = col:next(18)
-	Draw_Text("MODS", label.x, label.y, 14, "muted")
+	Draw_Text(#srcs > 0 and "PICKED BY MODHACK" or "MODS", label.x, label.y, 14, "muted")
 	local picked = Gui_List("mods_" .. g.key, col:rest(), #g.mods, 92, function(i, rr, st) mod_row(g.mods[i], rr, st) end, { gap = 10 })
 	if picked then open_mod(g.mods[picked]) end
+end
+
+-- The rows of a site browser's category column.
+local function browse_rows(b)
+	local rows = { { text = "All mods", on = b.cat == nil } }
+	local top = b.cats.top
+	if top == "loading" then rows[#rows + 1] = { text = "Loading...", dead = true } end
+	for _, c in ipairs(type(top) == "table" and top or {}) do
+		rows[#rows + 1] = { text = c.name, count = c.count, id = c.id, on = b.cat == c.id, more = c.more }
+		if b.open == c.id then
+			local subs = b.cats[c.id]
+			if subs == "loading" then rows[#rows + 1] = { text = "Loading...", dead = true, depth = 1 } end
+			for _, s in ipairs(type(subs) == "table" and subs or {}) do
+				rows[#rows + 1] = { text = s.name, count = s.count, id = s.id, on = b.cat == s.id, depth = 1 }
+			end
+		end
+	end
+	return rows
+end
+
+-- A site's mods for one game: categories on the left, search / sort and the mod grid on the right.
+-- More pages load as the grid nears its end (pad or wheel).
+local function browse_view(body)
+	local b = browse
+	local site, g = b.src.site, b.g
+	local side, main = Gui_Cut(body, "left", 300, 24)
+
+	local top, list_r = Gui_Cut(side, "top", 40, 14)
+	if Gui_Button("back", { x = top.x, y = top.y, w = 120, h = 40 }, "Back", { size = 17 }) then go_back() end
+	Draw_Text_Fit(site.name:upper(), top.x + 138, top.y + 11, top.w - 138, 16, "accent")
+	Gui_Panel(list_r, { color = Gui_Alpha("panel", 190) })
+	local rows = browse_rows(b)
+	Gui_Group("b_cats", { trap = "y" })
+	local cp = Gui_List("b_cats", Gui_Inset(list_r, 10), #rows, 46, function(i, rr, st)
+		local row = rows[i]
+		side_row(rr, st, row.text, row.count, row.on, row.depth)
+	end)
+	Gui_Group_End()
+	if cp and not rows[cp].dead then
+		local row = rows[cp]
+		b.cat, b.cat_name = row.id, row.id and row.text or nil
+		if not row.depth then -- a top category opens its subcategories (another press on one keeps them)
+			b.open = row.more and row.id or nil
+			if row.more then browse_cats(row.id) end
+		end
+		browse_fetch(true)
+	end
+
+	local head, rest = Gui_Cut(main, "top", 40, 10)
+	Gui_Label(head, g.name, { size = 30, valign = "center" })
+	local bar
+	bar, rest = Gui_Cut(rest, "top", 54, 14)
+	local sorts = type(site.def.sorts) == "table" and site.def.sorts or {}
+	local search_r = bar
+	if #sorts > 0 then
+		local sort_r
+		sort_r, search_r = Gui_Cut(bar, "right", 270, 12)
+		if Gui_Button("b_sort", sort_r, sorts[b.sort].name, { size = 17 }) then
+			b.sort = b.sort % #sorts + 1
+			browse_fetch(true)
+		end
+	end
+	local text, changed, submitted = Gui_TextInput("b_search", search_r, b.typed, "Search " .. site.name)
+	if changed then b.typed, b.typed_at = text, Time() end
+	if b.typed ~= b.search and (submitted or (b.typed_at and Time() - b.typed_at > 0.8)) then
+		b.search = b.typed
+		browse_fetch(true)
+	end
+
+	local line
+	line, rest = Gui_Cut(rest, "top", 22, 12)
+	if b.err then
+		Draw_Text_Fit(b.err, line.x, line.y, line.w, 16, "warn")
+	elseif b.total then
+		local s = b.total .. (b.total == 1 and " mod" or " mods")
+		if b.cat_name then s = s .. " in " .. b.cat_name end
+		if b.search ~= "" then s = s .. " matching \"" .. b.search .. "\"" end
+		if b.loading and #b.items > 0 then s = s .. "  ·  loading more..." end
+		Draw_Text_Fit(s, line.x, line.y, line.w, 16, "muted")
+	end
+
+	if #b.items == 0 then
+		if b.loading then
+			Gui_Progress(Gui_Center(rest, 420, 40), -1, "Loading " .. site.name .. "...")
+		elseif b.err then
+			if empty_card(rest, "Couldn't load " .. site.name, b.err, "Try again") then
+				if b.cats.top and #b.cats.top == 0 then b.cats.top = nil end
+				browse_cats(nil)
+				browse_fetch(true)
+			end
+		else
+			empty_card(rest, "No mods here", b.search ~= "" and ("Nothing matches \"" .. b.search .. "\".") or "Nothing in this category.")
+		end
+		return
+	end
+	local cols = math.max(2, math.floor(rest.w / 300))
+	local seen = 0
+	local picked = Gui_Grid("b_grid", rest, #b.items, { cols = cols, cell_h = tile_h(rest.w, cols, 18), gap = 18 }, function(i)
+		seen = math.max(seen, i)
+		local it = b.items[i]
+		local bits = {}
+		if it.category then bits[#bits + 1] = it.category end
+		if it.author then bits[#bits + 1] = "by " .. it.author end
+		local key = site_key(b.src, g, it.id)
+		local r, m = registry[key], site_mods[key]
+		local badge = nil
+		if job and job.mod == m and m then badge = "Installing..."
+		elseif r then badge = (m and status(m) == "update") and "Update" or "Installed"
+		elseif it.files == false then badge = "Elsewhere" end
+		return { title = it.name, sub = table.concat(bits, "  ·  "), image = it.image, badge = badge }
+	end)
+	if b.focus_grid then
+		b.focus_grid = nil
+		want_focus = "b_grid"
+	end
+	if seen >= #b.items - cols * 2 then browse_fetch(false) end
+	if picked then open_mod(site_mod(b.src, g, b.items[picked])) end
+end
+
+-- "Which download?" for a site mod with several files.
+local function draw_file_menu()
+	if not file_pick then return end
+	if not Gui_Is_Open("files") then file_pick = nil return end
+	local m = file_pick
+	local items = {}
+	for i, f in ipairs(m.downloads) do
+		local bits = {}
+		if human_size(f.size) then bits[#bits + 1] = human_size(f.size) end
+		if f.date then bits[#bits + 1] = os.date("%Y-%m-%d", f.date) end
+		if f.version and f.version ~= "" then bits[#bits + 1] = "v" .. f.version end
+		if f.description and f.description ~= "" then bits[#bits + 1] = f.description end
+		if i == 1 then bits[#bits + 1] = "newest" end
+		local c = m.checks[f]
+		if c then bits[#bits + 1] = c.text end
+		items[i] = { text = f.name, sub = table.concat(bits, "  ·  ") }
+	end
+	local picked = Gui_Menu("files", items, { title = "Which download of " .. m.name .. "?", width = 820, row_h = 66 })
+	if picked then
+		file_pick = nil
+		confirm_site_file(m, m.downloads[picked])
+	end
 end
 
 local function mod_view(body)
@@ -1449,22 +2087,31 @@ local function mod_view(body)
 	-- right: the mod's picture (whole, letterboxed) + facts
 	local art_r, rest = Gui_Cut(side, "top", math.floor(side.w * 9 / 16), 16)
 	Draw_Rect(art_r.x, art_r.y, art_r.w, art_r.h, { 0, 0, 0, 150 }, 14)
-	if not (m.art and Gui_Image(art_r, m.art, { fit = "contain", radius = 14 })) then art(art_r, m.game.art, m.name, "cover", 14) end
+	local pic = m.images and m.images[1] or m.art
+	if not (pic and Gui_Image(art_r, pic, { fit = "contain", radius = 14 })) then art(art_r, m.game.art, m.name, "cover", 14) end
 	local size = m.dl_size or (not m.url and m.size) or nil
-	local from = m.url and m.url:match("^https?://([^/]+)") or (m.homepage and m.homepage:match("^https?://([^/]+)"))
+	local from = m.src and m.src.site.name or
+		(m.url and m.url:match("^https?://([^/]+)") or (m.homepage and m.homepage:match("^https?://([^/]+)")))
+	local check = m.src and m.checks[m.downloads[1] or false] or nil
+	local contents = nil
+	if check then contents = check.text elseif check == false then contents = "Checking..." end
 	facts(rest, fact_rows({
 		{ "Game", m.game.name },
 		{ "Type", m.type == "hard" and "Hard mod: changes the game" or "Soft mod: loads on top" },
 		{ "Author", m.author },
 		{ "Version", m.version },
-		{ "Download", human_size(size) },
+		{ "Category", m.category },
+		{ "Download", human_size(size) and (human_size(size) .. (m.src and #m.downloads > 1 and ("  (" .. #m.downloads .. " files)") or "")) },
+		{ "Contents", contents },
 		{ "From", from },
 		{ "Installed on", r and m.type == "hard" and r.title ~= "" and ((r.copy == "1" and "the copy " or "") .. r.title) or nil },
-	}, 7))
+	}, 9))
 
 	-- left: title, actions, about
-	local col = page_head(main, m.game.name:upper() .. "  ·  " .. platform_name(m.game.platform):upper(), m.name,
-		{ type_chip(m), status_chip(m) })
+	local over = m.game.name:upper() .. "  ·  " .. platform_name(m.game.platform):upper()
+	if m.src then over = m.src.site.name:upper() .. "  ·  " .. m.game.name:upper() end
+	local col = page_head(main, over, m.name,
+		{ type_chip(m), status_chip(m), check and not check.ok and { "MAY NEED MANUAL INSTALL", "warn" } or nil })
 	local act = col:next(62)
 	if st == "busy" then
 		Gui_Panel(act, { color = Gui_Alpha("panel", 220) })
@@ -1477,6 +2124,8 @@ local function mod_view(body)
 		local label = (hard and "Install to Game..." or "Install")
 		if st == "update" then label = hard and "Update..." or "Update" end
 		if st == "installed" then label = hard and "Reinstall..." or "Reinstall" end
+		if m.src and #m.downloads > 1 and not hard then label = label .. "..." end
+		if m.src and m.details == "loading" then label = "Loading..." end
 		local can_remove = st == "installed" or st == "update"
 		local web = m.homepage and m.homepage ~= ""
 		local weights = { 1.5 }
@@ -1503,7 +2152,10 @@ local function mod_view(body)
 		local inner = Gui_Inset(dr, 24, 20)
 		local sc = Gui_Scroll("about", inner)
 		local bc = Gui_Column(sc, 10)
-		paragraphs(bc, m.description ~= "" and m.description or "No description yet.", 18, "text", inner.w - 14)
+		local text = m.description ~= "" and m.description or "No description yet."
+		if m.src and m.details == "loading" then text = "Loading from " .. m.src.site.name .. "..." end
+		if m.src and m.details == "failed" then text = "Couldn't load this mod from " .. m.src.site.name .. ": " .. tostring(m.details_err) end
+		paragraphs(bc, text, 18, "text", inner.w - 14)
 		Gui_Scroll_End(bc:used())
 	end
 end
@@ -1620,6 +2272,7 @@ return {
 		os.remove(COPYING)
 		K.remove(STAGE)
 		load_registry()
+		load_sites()
 		refresh_library()
 		refresh()
 		want_focus = "games"
@@ -1627,14 +2280,22 @@ return {
 
 	frame = function(dt, w, h)
 		pump_job()
+		pump_tasks()
 		Draw_Wallpaper()
-		backdrop(mod_page and (mod_page.art or mod_page.game.art) or (game_page and game_page.art), w, h)
+		local bg = game_page and game_page.art
+		if browse then bg = browse.g.art end
+		if mod_page then bg = mod_page.art or mod_page.game.art end
+		backdrop(bg, w, h)
 		local screen = Gui_Inset(Gui_Screen(), math.floor(w * 0.04), 22, math.floor(w * 0.04), 70)
 		local head, body = Gui_Cut(screen, "top", 64, 22)
 		header(head)
-		if mod_page then mod_view(body) elseif game_page then game_view(body) else list_page(body) end
+		if mod_page then mod_view(body)
+		elseif browse then browse_view(body)
+		elseif game_page then game_view(body)
+		else list_page(body) end
 		toasts(w, h)
 		draw_picker(w, h)
+		draw_file_menu()
 		if want_focus then
 			Gui_Focus(want_focus)
 			want_focus = nil
@@ -1642,7 +2303,7 @@ return {
 		if Gui_Back() then go_back() end
 		if pick then
 			Gui_Hints({ { "A", "Select" }, { "B", pick.step == "game" and "Cancel" or "Back" } })
-		elseif mod_page or game_page then
+		elseif mod_page or game_page or browse then
 			Gui_Hints({ { "A", "Select" }, { "LB / RB", "Tabs" }, { "B", "Back" } })
 		else
 			Gui_Hints({ { "A", "Open" }, { "LB / RB", "Tabs" }, { "B", "Close" } })

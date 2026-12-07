@@ -14,7 +14,7 @@ mods/<platform>/<game>/
 ```
 
 `<platform>` is Saber's platform folder: `pc`, `ps1`, `ps2`, `psp`, `nes`, `snes`, `n64`, `gb`,
-`gbc`, `gba`, `nds`, `3ds`, `gc`, `wii`, `md`, `sms`, `gg`, `pce`, `dc`, `a2600`, `ps3`. Folders
+`gbc`, `gba`, `nds`, `3ds`, `gc`, `wii`, `switch`, `md`, `sms`, `gg`, `pce`, `dc`, `a2600`, `ps3`. Folders
 starting with `_` or `.` are ignored, so you can keep drafts there.
 
 ## game.ini
@@ -81,9 +81,10 @@ game) or **Install directly** (changes that game, with backups). Copies are made
 - `.cue` / `.gdi` / `.m3u` image: a folder `<name>/` with the image's files + `_Saber/saber.ini`
 - `_Saber` folder game (PC games, installed discs): the whole folder, `title=` renamed, play records left out
 
-Install with no `install.lua`: the mod's single `.ips` or `.bps` (from the download or the mod folder)
-is applied to the game's ROM. BPS checks it's the right ROM and that the result is correct; a SNES ROM
-with a 512-byte copier header is handled. Anything else needs an `install.lua`.
+Install with no `install.lua`: the mod's `.ips` or `.bps` (from the download or the mod folder) is
+applied to the game's ROM; with several, the player picks one. BPS checks it's the right ROM and that the
+result is correct; a SNES ROM with a 512-byte copier header is handled. Anything else needs an
+`install.lua`.
 
 Remove: a copy is deleted. On the original, the files the mod backed up are put back.
 
@@ -148,9 +149,79 @@ What `m` holds:
 | `m.github_release(repo, pattern [, tag])` | the asset of a release (default: the latest) whose name matches a Lua pattern: `{url, name, size, tag}`, or `nil, err` (doesn't raise, so you can fall back to a pinned URL) |
 | `m.rom_crc(path)` | CRC32 hex of a ROM file without its 512-byte copier header, and whether it had one |
 | `m.ask(text, {options})` | ask the player; returns the picked index or nil |
+| `m.choose(text, {{name, description}, ...})` | a longer list to pick from; the picked index or nil |
+| `m.unpack(archive, dest)` | unpack a `.zip`, `.7z` or `.rar` (how: below) |
 | `m.progress(frac, text)` | the progress line (`frac < 0` = busy) |
 | `m.crc32(data)`, `m.crc_hex(n)`, `m.step()`, `m.log(text)` | |
 
 A full example, a hack whose patch is a GitHub release asset: `mods/snes/chrono trigger/hard/shrek trigger/install.lua`.
 
-Not built in yet: xdelta / UPS patches, 7z / rar archives.
+Archives: a `url` download (or `m.unpack`) that is a `.zip` is unpacked by Saber; `.7z` and `.rar`
+use 7-Zip when it's installed (`Program Files\7-Zip`, or `APP/apps/7-Zip/`), else Windows' own
+`tar.exe` for `.rar`, and for `.7z` ModHack asks to download 7-Zip's small `7zr.exe` from 7-zip.org
+(kept in `SAVE_DIR/tools/`). Needs a Saber with `Run`.
+
+Not built in yet: xdelta / UPS patches.
+
+## Mod sites (`sites/`)
+
+Besides the catalog, ModHack browses mod sites live. Each site is one script in the channel's `sites/`
+folder (`sites/gamebanana.lua` is the example); a game page gets a **Browse <site>** button for every
+site that covers it, which opens the site's mods with its categories, a search box, sorting, and more
+pages loading as you scroll. Picking a mod shows its page (pictures, description, files) with the usual
+Install / Remove / Web page.
+
+A site only lists and downloads; ModHack installs, by platform (`installers.lua`), so the same few ways
+console mods are packed work for every site:
+
+- **Switch** (`layeredfs`, soft mod): ModHack finds the mod's `romfs/`, `exefs/` and `cheats/`
+  folders anywhere in the download (`romfs/` at the top, inside a folder, in
+  `atmosphere/contents/<title id>/`...). A mod shipped without the `romfs/` folder around the game's
+  folders is found from the site game's `romfs_dirs`. Several alternative versions in one download
+  (one per character it replaces...) are offered as a list; a `romfs/` folder and an `exefs/` folder
+  that go together are installed together. The result is a soft mod in
+  `APP/mods/switch/<Game>/<Mod>/` with a `mod.ini` and thumbnail from the site, so it shows in the
+  game's Mods menu and Saber hands it to the emulator.
+- **Cartridge platforms** (`patch`, hard mod): the download's `.ips` / `.bps` patches a game in the
+  library, with the same Install to Game... popup as catalog hacks.
+
+Before downloading, ModHack checks what the newest file holds (when the site can list an archive's
+contents) and shows it on the mod's page: "romfs", "exefs + romfs", "3 versions to pick from", or a
+warning when there's nothing it can install (links to another host, save files...).
+
+A site script returns a table:
+
+```lua
+return {
+	name = "GameBanana",
+	games = {   -- the games it covers (merged into the catalog by platform + ids, or added)
+		{ platform = "switch", ids = { "0100152000022000" }, name = "Mario Kart 8 Deluxe",
+		  site_id = 6507,                 -- anything the functions below need
+		  description = "...", image = "https://...",            -- optional (16:9)
+		  method = "layeredfs",           -- optional, else by platform (installers.lua)
+		  romfs_dirs = { "Audio", "Course", "Driver", "Kart", "UI" } },  -- optional layout hint
+	},
+	sorts = { { id = "Generic_MostDownloaded", name = "Most downloaded" }, ... },  -- optional
+
+	list = function(s, game, q)          -- q = { page (1..), search, category, sort }
+		return { items = { { id, name, author, category, image, version, url, files = false? }, ... },
+		         total = 4532, more = true }
+	end,
+	details = function(s, game, id)
+		return { name, author, version, category, summary, description, images = { url, ... },
+		         homepage, updated,
+		         files = { { id, name, size, url, date, version, description, flagged }, ... } }  -- newest first
+	end,
+	categories = function(s, game, parent)  -- optional; parent = nil: the top ones
+		return { { id, name, count, more = has_subcategories }, ... }
+	end,
+	contents = function(s, game, file)      -- optional: the paths inside a file, before downloading
+		return { "Mod/romfs/Driver/Mario.szs", ... }
+	end,
+}
+```
+
+The functions run in a coroutine and can wait: `s.get(url [, headers])` (body), `s.json(url [, headers])`,
+`s.encode(value)` (for a URL query), `s.html_text(html)` (plain paragraphs), `s.log(text)`. Raise an
+error to fail; the player sees the message. Installed site mods are listed in `installed.txt` under
+`@<site>/<platform>/<game id>/<mod id>`; a newer file on the site shows the mod as **Update**.
