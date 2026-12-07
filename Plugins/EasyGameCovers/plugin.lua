@@ -10,6 +10,8 @@
 --   Xbox: the XBE's title ID ("MS-004") is looked up in libretro's redump list; box art from
 --   libretro-thumbnails (GitHub)
 -- Console icons for Saber's GAMES tab (Console Icons setting), linked, never bundled:
+--   Logos: the consoles' official logos as white PNGs from github.com/HVR88/Monochrome-Gaming-Logos
+--     (Saber draws them in each platform's colour; a one-line version goes on the card banner)
 --   Consoles: console photos from the Carbon EmulationStation theme (github.com/fabricecaruso/es-theme-carbon)
 --   Flat Consoles / Controllers: libretro's retroarch-assets icons (systematic / monochrome sets)
 --   A link that stops working just leaves Saber's own drawing for that platform.
@@ -308,6 +310,34 @@ end
 -- with Set_Platform_Icon.
 
 local CARBON = "https://raw.githubusercontent.com/fabricecaruso/es-theme-carbon/master/art/consoles/"
+local HVR = "https://raw.githubusercontent.com/HVR88/Monochrome-Gaming-Logos/main/png/"
+
+-- Saber platform -> HVR88 logo file names: { tile (emblem-like, compact), banner (one line) }
+local LOGO_NAMES = {
+    pc = { "windows_alt", "windows" },
+    ps1 = { "playstation_tall", "playstation_ps_compact" },
+    ps2 = { "playstation2_tall", "playstation_ps2_alt" },
+    psp = { "playstation_psp", "playstation_psp_alt" },
+    ps3 = { "playstation3_tall", "playstation_ps3_compact" },
+    dc = { "sega_dreamcast_tall_alt", "sega_dreamcast_alt" },
+    gb = { "nintendo_gameboy", "nintendo_gameboy_alt" },
+    gbc = { "nintendo_gameboy_color", "nintendo_gameboy_color_alt" },
+    gba = { "nintendo_gameboy_advance", "nintendo_gameboy_advance_flat_alt" },
+    nes = { "nintendo_nes", "nintendo_nes_alt2" },
+    snes = { "nintendo_snes", "nintendo_snes" },
+    n64 = { "nintendo_64_tall_alt", "nintendo_64" },
+    md = { "sega_megadrive", "sega_megadrive" },
+    sms = { "sega_master_system", "sega_master_system" },
+    gg = { "sega_gamegear_tall", "sega_gamegear" },
+    nds = { "nintendo_ds", "nintendo_ds" },
+    pce = { "nec_pcengine_alt", "nec_pcengine_alt" },
+    a2600 = { "atari_2600_alt", "atari_2600" },
+    gc = { "nintendo_gamecube_tall", "nintendo_gamecube" },
+    wii = { "nintendo_wii_tall", "nintendo_wii_alt" },
+    ["3ds"] = { "nintendo_3ds", "nintendo_3ds" },
+    switch = { "nintendo_switch_tall", "nintendo_switch" },
+    xbox = { "xbox_original_tall", "xbox_original_alt" },
+}
 local RA_ICONS = "https://raw.githubusercontent.com/libretro/retroarch-assets/master/xmb/"
 
 -- Saber platform -> Carbon's file name (every Saber platform, PC too)
@@ -325,9 +355,13 @@ local RA_NAMES = {
 }
 for plat, sys in pairs(ROM_SYSTEMS) do RA_NAMES[plat] = sys end
 
--- url(platform) -> link or nil; tint = a white glyph Saber draws in the platform's colour;
--- fallback = sets to look in after it (libretro's flat set has no PS3)
+-- url(platform) -> link or nil; wide(platform) -> optional one-line logo for the card banner;
+-- tint = white glyphs Saber draws in the platform's colour; fallback = sets to look in after it
+-- (libretro's flat set has no PS3)
 local ICON_SETS = {
+    logos = { tint = true, fallback = {},
+        url = function(plat) return LOGO_NAMES[plat] and HVR .. LOGO_NAMES[plat][1] .. ".png" end,
+        wide = function(plat) return LOGO_NAMES[plat] and HVR .. LOGO_NAMES[plat][2] .. ".png" end },
     consoles = { tint = false, fallback = {},
         url = function(plat) return CARBON_NAMES[plat] and CARBON .. CARBON_NAMES[plat] .. ".png" end },
     flat = { tint = false, fallback = { "controllers" },
@@ -335,12 +369,21 @@ local ICON_SETS = {
     controllers = { tint = true, fallback = {},
         url = function(plat) return RA_NAMES[plat] and RA_ICONS .. "monochrome/png/" .. url_encode(RA_NAMES[plat]) .. ".png" end },
 }
-local ICON_OPTIONS = { Consoles = "consoles", ["Flat Consoles"] = "flat", Controllers = "controllers" } -- Off = nil
+local ICON_OPTIONS = { Logos = "logos", Consoles = "consoles", ["Flat Consoles"] = "flat", Controllers = "controllers" } -- Off = nil
 
 local icon_busy, icon_failed = false, {}
 
 local function icon_rel(set, plat)
     return "icons/" .. set .. "/" .. plat .. ".png"
+end
+
+local function wide_rel(set, plat)
+    return "icons/" .. set .. "/" .. plat .. "_wide.png"
+end
+
+local function show_icon(set, plat)
+    local wide = exists(wide_rel(set, plat)) and abs(wide_rel(set, plat)) or nil
+    Set_Platform_Icon(plat, abs(icon_rel(set, plat)), ICON_SETS[set].tint, wide)
 end
 
 -- the chosen set, then its fallbacks
@@ -359,7 +402,7 @@ local function sync_icons(retry)
         local shown = false
         for _, s in ipairs(set and icon_chain(set) or {}) do
             if exists(icon_rel(s, plat)) then
-                Set_Platform_Icon(plat, abs(icon_rel(s, plat)), ICON_SETS[s].tint)
+                show_icon(s, plat)
                 shown = true
                 break
             end
@@ -379,6 +422,9 @@ local function sync_icons(retry)
                     jobs[#jobs + 1] = { plat = plat, set = s }
                 end
             end
+        elseif ICON_SETS[set].wide and exists(icon_rel(set, plat)) and not exists(wide_rel(set, plat))
+            and not icon_failed[set .. "/" .. plat .. "_wide"] then
+            jobs[#jobs + 1] = { plat = plat, set = set, only_wide = true }
         end
     end
     if #jobs == 0 then return end
@@ -391,20 +437,48 @@ local function sync_icons(retry)
             icon_busy = false
             return
         end
-        local rel = icon_rel(job.set, job.plat)
+        local set = ICON_SETS[job.set]
+        -- the banner logo (optional) after the tile picture
+        local function fetch_wide(done)
+            local wide = set.wide and set.wide(job.plat)
+            if not wide then return done() end
+            local rel = wide_rel(job.set, job.plat)
+            Http_Download(wide, abs(rel) .. ".part", function(ok, result)
+                if ok then
+                    os.remove(abs(rel))
+                    os.rename(abs(rel) .. ".part", abs(rel))
+                else
+                    os.remove(abs(rel) .. ".part")
+                    icon_failed[job.set .. "/" .. job.plat .. "_wide"] = true
+                    saber.log("no " .. job.set .. " banner logo for " .. job.plat .. ": " .. tostring(result))
+                end
+                done()
+            end)
+        end
         Make_Dir(abs("icons/" .. job.set))
-        Http_Download(ICON_SETS[job.set].url(job.plat), abs(rel) .. ".part", function(ok, result)
+        if job.only_wide then
+            fetch_wide(function()
+                show_icon(job.set, job.plat)
+                next_icon()
+            end)
+            return
+        end
+        local rel = icon_rel(job.set, job.plat)
+        Http_Download(set.url(job.plat), abs(rel) .. ".part", function(ok, result)
             if ok then
                 os.remove(abs(rel))
                 os.rename(abs(rel) .. ".part", abs(rel))
                 got[job.plat] = true
-                Set_Platform_Icon(job.plat, abs(rel), ICON_SETS[job.set].tint)
+                fetch_wide(function()
+                    show_icon(job.set, job.plat)
+                    next_icon()
+                end)
             else
                 os.remove(abs(rel) .. ".part")
                 icon_failed[job.set .. "/" .. job.plat] = true
                 saber.log("no " .. job.set .. " icon for " .. job.plat .. ": " .. tostring(result))
+                next_icon()
             end
-            next_icon()
         end)
     end
     next_icon()
@@ -555,9 +629,9 @@ return {
         },
         icons = {
             name = "Console Icons",
-            description = "GAMES tab platform icons: console photos (Carbon theme), libretro's flat consoles or controller glyphs, or Off for Saber's own drawings",
+            description = "GAMES tab platform icons: official logos (in each platform's colour, also on the card banner), console photos (Carbon theme), libretro's flat consoles or controller glyphs, or Off for Saber's own drawings",
             type = 'enum',
-            options = { 'Consoles', 'Flat Consoles', 'Controllers', 'Off' },
+            options = { 'Logos', 'Consoles', 'Flat Consoles', 'Controllers', 'Off' },
             default = 1,
             order = 3,
         },
