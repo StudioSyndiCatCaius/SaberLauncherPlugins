@@ -40,8 +40,10 @@ return {
 	homepage = "https://gamebanana.com",
 
 	-- The games browsed here. platform = Saber's platform folder; ids = what gameids.txt would list
-	-- (Switch: the title ID); site_id = the game's number on GameBanana (gamebanana.com/games/<id>).
-	-- Optional: name, description, image (16:9), method (installers.lua), romfs_dirs (layout hint).
+	-- (Switch: the title ID; Wii: the disc IDs of every region, first one's 3 letters = the game code
+	-- in the Riivolution XML ModHack writes); site_id = the game's number on GameBanana
+	-- (gamebanana.com/games/<id>). Optional: name, description, image (16:9), method (installers.lua),
+	-- romfs_dirs / disc_dirs (layout hints: the game's top romfs / disc folders).
 	games = {
 		{
 			platform = "switch",
@@ -55,6 +57,109 @@ return {
 			-- the game's top romfs folders, for mods packed without the romfs/ folder around them
 			romfs_dirs = { "Audio", "Common", "Course", "Demo", "Driver", "Effect", "Item", "Kart", "Mii",
 				"Object", "RaceCommon", "UI" },
+		},
+		-- Wii (Dolphin): installed as Riivolution patches, applied when the game boots (installers.lua)
+		{
+			platform = "wii",
+			ids = { "RMCE01", "RMCP01", "RMCJ01", "RMCK01", "RMCC01", "RMCR01" },
+			name = "Mario Kart Wii",
+			site_id = 5896,
+			description = "Nintendo's 2008 Wii kart racer and one of the most modded Wii games: custom tracks and " ..
+				"track packs, character and kart skins, music and menus. Each mod becomes a Riivolution patch " ..
+				"that Dolphin applies as the game boots, so your game image stays untouched and every mod can be " ..
+				"turned on or off from the game's Mods menu.",
+			image = "https://images.gamebanana.com/img/banners/games/5adf8fd91db24.jpg",
+			disc_dirs = { "Boot", "Demo", "Race", "Scene", "Sound", "rel", "thp" },
+		},
+		{
+			platform = "wii",
+			ids = { "RSBE01", "RSBP01", "RSBJ01", "RSBK01" },
+			name = "Super Smash Bros. Brawl",
+			site_id = 5678,
+			description = "The 2008 Smash Bros. GameBanana's Brawl section is its biggest Wii one: character " ..
+				"skins and models, stages, music, menus and effects. Files made for the SD card (pf/ folder) are " ..
+				"put on the disc where they belong; Riivolution packs install as they are.",
+			image = "https://images.gamebanana.com/img/banners/games/67af43ec7e683.jpg",
+			disc_dirs = { "fighter", "stage", "menu2", "menu", "sound", "item", "info", "info2", "module", "effect",
+				"system", "toy", "movie", "minigame", "string" },
+		},
+		{
+			platform = "wii",
+			ids = { "SUKE01", "SUKP01", "SUKJ01", "SUKK01" },
+			name = "Kirby's Return to Dream Land",
+			site_id = 6231,
+			description = "Kirby's 2011 four-player platformer (Kirby's Adventure Wii in Europe): character " ..
+				"recolors and models, music and texture mods.",
+			image = "https://images.gamebanana.com/img/banners/games/5a35b2029ad43.jpg",
+			disc_dirs = { "g3d", "lyt", "effect", "map", "msg", "mint", "sound", "fnt" },
+		},
+		{
+			platform = "wii",
+			ids = { "SMNE01", "SMNP01", "SMNJ01", "SMNK01", "SMNW01", "SMNC01" },
+			name = "New Super Mario Bros. Wii",
+			site_id = 6247,
+			description = "The 2009 four-player side-scroller: custom levels and level packs, character and " ..
+				"enemy skins, music and menus.",
+			image = "https://images.gamebanana.com/img/banners/games/64d413c98374f.jpg",
+			disc_dirs = { "Stage", "Object", "Layout", "Env", "Effect", "MovieDemo", "Replay", "Sound", "Font" },
+		},
+		{
+			platform = "wii",
+			ids = { "SSQE01", "SSQP01", "SSQJ01", "SSQK01", "SSQW01" },
+			name = "Mario Party 9",
+			site_id = 6248,
+			description = "The 2012 Mario Party: character skins, boards, music and menu mods.",
+			image = "https://images.gamebanana.com/img/banners/games/5a50b658f1fff.jpg",
+		},
+		{
+			platform = "wii",
+			ids = { "SNCE8P", "SNCP8P", "SNCJ8P" },
+			name = "Sonic Colors",
+			site_id = 6243,
+			description = "Sonic's 2010 Wii adventure (Sonic Colours in Europe): character skins, music and " ..
+				"texture mods.",
+			image = "https://images.gamebanana.com/img/banners/games/5a3d9c0c11239.jpg",
+		},
+		{
+			platform = "wii",
+			ids = { "RSPE01", "RSPP01", "RSPJ01", "RSPK01", "RSPW01" },
+			name = "Wii Sports",
+			site_id = 6532,
+			description = "The Wii's 2006 pack-in: tennis, baseball, bowling, golf and boxing. Mods change " ..
+				"courts, balls, music and menus.",
+			image = "https://images.gamebanana.com/img/banners/games/5b3d1dc59da51.jpg",
+		},
+		{
+			platform = "wii",
+			ids = { "RZTE01", "RZTP01", "RZTJ01", "RZTK01", "RZTW01" },
+			name = "Wii Sports Resort",
+			site_id = 6332,
+			description = "Wuhu Island's 2009 sports collection: texture, music and menu mods.",
+			image = "https://images.gamebanana.com/img/banners/games/5b4a4e16984b5.jpg",
+		},
+		{
+			platform = "wii",
+			ids = { "SB4E01", "SB4P01", "SB4J01", "SB4K01", "SB4W01", "SB4C01" },
+			name = "Super Mario Galaxy 2",
+			site_id = 6867,
+			description = "Mario's 2010 return to space: custom galaxies, character skins, music and texture mods.",
+			image = "https://images.gamebanana.com/img/banners/games/5c2be63b7f305.jpg",
+		},
+		{
+			platform = "wii",
+			ids = { "RMGE01", "RMGP01", "RMGJ01", "RMGK01", "RMGC01", "RMGR01" },
+			name = "Super Mario Galaxy",
+			site_id = 5950,
+			description = "Mario's 2007 trip through the galaxies: character skins, music and texture mods.",
+			image = "https://images.gamebanana.com/img/banners/games/59761441465cf.jpg",
+		},
+		{
+			platform = "wii",
+			ids = { "R8PE01", "R8PP01", "R8PJ01", "R8PK01", "R8PC01" },
+			name = "Super Paper Mario",
+			site_id = 6576,
+			description = "The 2007 Paper Mario that flips between 2D and 3D: character, texture and music mods.",
+			image = "https://images.gamebanana.com/img/banners/games/5b48ba337f885.jpg",
 		},
 	},
 

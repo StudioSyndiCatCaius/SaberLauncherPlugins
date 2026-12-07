@@ -182,11 +182,21 @@ console mods are packed work for every site:
   that go together are installed together. The result is a soft mod in
   `APP/mods/switch/<Game>/<Mod>/` with a `mod.ini` and thumbnail from the site, so it shows in the
   game's Mods menu and Saber hands it to the emulator.
+- **Wii** (`riivolution`, soft mod): Dolphin applies a Riivolution patch as the game boots, so the game
+  image is never changed. A download with a `riivolution/` folder (or a loose Riivolution `.xml`) is
+  installed as it is: the folder above `riivolution/` is the patch's SD card root. Game files laid out
+  like the disc (found from the site game's `disc_dirs`, or an extracted disc's `files/` folder: Brawl's
+  `pf/`, `Race/Course/...`) go to `files/` and are put back at the same place on the disc; loose game
+  files (`mr_mario.szs`...) replace the disc's files of the same name. For both, ModHack writes
+  `riivolution/saber.xml`. Dolphin texture packs (`tex1_*.png` / `.dds`) go to `textures/`, which Saber
+  links into Dolphin's `Load/Textures/<game id>/`. Homebrew Channel mods (a launcher in `apps/` + Gecko
+  codes, like Project M) and save files are flagged as not installable.
 - **Cartridge platforms** (`patch`, hard mod): the download's `.ips` / `.bps` patches a game in the
   library, with the same Install to Game... popup as catalog hacks.
 
 Before downloading, ModHack checks what the newest file holds (when the site can list an archive's
-contents) and shows it on the mod's page: "romfs", "exefs + romfs", "3 versions to pick from", or a
+contents) and shows it on the mod's page: "romfs", "exefs + romfs", "Riivolution patch", "Texture
+pack (28 textures)", "3 versions to pick from", or a
 warning when there's nothing it can install (links to another host, save files...).
 
 A site script returns a table:

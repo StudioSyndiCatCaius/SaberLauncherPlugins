@@ -1,0 +1,5 @@
+# Wii disc IDs (6 characters): USA, Europe, Japan, Korea
+RSBE01
+RSBP01
+RSBJ01
+RSBK01

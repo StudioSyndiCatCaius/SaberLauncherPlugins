@@ -1,0 +1,7 @@
+# Wii disc IDs (6 characters): USA, Europe, Japan, Korea, China, Russia
+RMCE01
+RMCP01
+RMCJ01
+RMCK01
+RMCC01
+RMCR01

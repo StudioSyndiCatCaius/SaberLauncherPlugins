@@ -26,7 +26,8 @@
 -- it covers (merged into the catalog by platform + ids, or added as new games), and pages / details /
 -- archive contents of their mods; it runs in a coroutine (s.get / s.json wait without freezing). How a
 -- downloaded mod is installed is ModHack's, by platform (installers.lua): Switch mods are found in any
--- of the usual layouts and installed as soft mods, cartridge hacks patch the ROM as hard mods.
+-- of the usual layouts and installed as soft mods, Wii mods become Riivolution patches (soft mods Dolphin
+-- applies at boot), cartridge hacks patch the ROM as hard mods.
 -- .7z / .rar downloads are unpacked by 7-Zip (if installed; else 7zr.exe on request) or Windows' tar.
 
 local K = dofile(CHANNEL_DIR .. "/modkit.lua")
@@ -1322,6 +1323,8 @@ local function site_mod(src, g, it)
 	if m.folder == "" then m.folder = tostring(it.id) end
 	if method == "layeredfs" then
 		m.installer = { install = function(ctx) I.install_layeredfs(ctx, m.name, src.game.romfs_dirs) end }
+	elseif method == "riivolution" then
+		m.installer = { install = function(ctx) I.install_riivolution(ctx, m.name, src.game) end }
 	end
 	site_mods[key] = m
 	return m
@@ -1334,7 +1337,7 @@ local function check_file(m, f)
 	m.checks[f] = false -- loading
 	spawn(function() return def.contents(SITE_CTX, m.src.game, f) end, function(ok, paths)
 		if ok and type(paths) == "table" and #paths > 0 then
-			m.checks[f] = I.check(m.method, paths, m.src.game.romfs_dirs)
+			m.checks[f] = I.check(m.method, paths, I.hints(m.src.game))
 		else
 			m.checks[f] = nil
 			if not ok then saber.log("ModHack: contents of " .. tostring(f.name) .. ": " .. tostring(paths)) end
