@@ -1,0 +1,4 @@
+# GameCube disc IDs (6 characters), every region
+GALE01
+GALP01
+GALJ01

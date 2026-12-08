@@ -1,0 +1,4 @@
+# 3DS product codes (CTR-P-xxxx)
+CTR-P-ASNE
+CTR-P-ASNP
+CTR-P-ASNJ

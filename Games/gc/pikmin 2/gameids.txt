@@ -1,0 +1,4 @@
+# GameCube disc IDs (6 characters), every region
+GPVE01
+GPVP01
+GPVJ01

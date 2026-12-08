@@ -1,0 +1,6 @@
+# Wii disc IDs (6 characters), every region
+RZTE01
+RZTP01
+RZTJ01
+RZTK01
+RZTW01

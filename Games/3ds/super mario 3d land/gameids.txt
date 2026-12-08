@@ -1,0 +1,5 @@
+# 3DS product codes (CTR-P-xxxx)
+CTR-P-AREE
+CTR-P-AREP
+CTR-P-AREZ
+CTR-P-AREW

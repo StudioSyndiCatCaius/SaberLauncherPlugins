@@ -1,0 +1,4 @@
+# 3DS product codes (CTR-P-xxxx)
+CTR-P-AJJE
+CTR-P-AJJP
+CTR-P-AJJJ

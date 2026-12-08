@@ -1,0 +1,7 @@
+# Wii disc IDs (6 characters), every region
+RMGE01
+RMGP01
+RMGJ01
+RMGK01
+RMGC01
+RMGR01

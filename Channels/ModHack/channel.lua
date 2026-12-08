@@ -407,12 +407,37 @@ local function script_meta(text)
 	return out
 end
 
+-- <site>.ini keys that are comma-separated lists (layout hints, installers.lua)
+local SITE_LIST_KEYS = { romfs_dirs = true, disc_dirs = true, twins = true }
+
 local function use_meta(target, text, kind)
 	if kind == "ids" then
+		target.id_list = {}
 		for line in (text or ""):gmatch("[^\r\n]+") do
 			local id = line:match("^%s*(.-)%s*$")
-			if id ~= "" and not id:match("^#") then target.ids[id:lower()] = true end
+			if id ~= "" and not id:match("^#") then
+				target.ids[id:lower()] = true
+				target.id_list[#target.id_list + 1] = id
+			end
 		end
+		return
+	end
+	-- <site>.ini in a game folder (MODS.md, sites): the game's entry on that site
+	local site_id = kind:match("^site:(.+)$")
+	if site_id then
+		local t = K.ini_parse(text)
+		for k, v in pairs(t) do
+			if SITE_LIST_KEYS[k] then
+				local list = {}
+				for item in v:gmatch("[^,]+") do
+					item = item:match("^%s*(.-)%s*$")
+					if item ~= "" then list[#list + 1] = item end
+				end
+				t[k] = list
+			end
+		end
+		target.site_data = target.site_data or {}
+		target.site_data[site_id] = t
 		return
 	end
 	if kind == "script" or kind == "mod" then
@@ -468,10 +493,23 @@ local function load_sites()
 	end
 end
 
--- Puts each site's games into the catalog: on the catalog game with the same platform and an id in
--- common (or the same name), else as a new game. g.sites = { {site, game = the site's entry} }.
+-- Puts each site's games into the catalog. A catalog game with a <site>.ini gets that site, with its
+-- own ids / name / art plus the ini's fields (`id` = the game's number on the site, site_id in the
+-- site script). A site's own `games` list (optional) is merged by platform + an id in common (or the
+-- same name), else added as a new game. g.sites = { {site, game = the site's entry} }.
 local function attach_sites()
 	for _, site in ipairs(sites) do
+		for _, g in ipairs(games) do
+			local data = g.site_data and g.site_data[site.id]
+			if data then
+				local sg = { platform = g.platform, ids = g.id_list or {}, name = g.name, description = g.description,
+					image = g.art }
+				for k, v in pairs(data) do sg[k] = v end
+				sg.site_id = tonumber(data.id) or data.id
+				g.sites = g.sites or {}
+				g.sites[#g.sites + 1] = { site = site, game = sg }
+			end
+		end
 		for _, sg in ipairs(type(site.def.games) == "table" and site.def.games or {}) do
 			local plat = tostring(sg.platform or ""):lower()
 			local ids = {}
@@ -581,6 +619,10 @@ local function read_tree(src, tree)
 				local lower = f.rel:lower()
 				if lower == "gameids.txt" then fetch_meta(src, f, g, "ids") end
 				if lower == "game.ini" then fetch_meta(src, f, g, "game") end
+				local stem = lower:match("^(.+)%.ini$")
+				for _, site in ipairs(sites) do
+					if stem == site.id then fetch_meta(src, f, g, "site:" .. site.id) end
+				end
 			end
 		end
 		for mk, mt in pairs(gt.mods) do
@@ -1345,6 +1387,8 @@ local function site_mod(src, g, it)
 		m.installer = { install = function(ctx) I.install_layeredfs(ctx, m.name, src.game.romfs_dirs) end }
 	elseif method == "riivolution" then
 		m.installer = { install = function(ctx) I.install_riivolution(ctx, m.name, src.game) end }
+	elseif method == "textures" then
+		m.installer = { install = function(ctx) I.install_textures(ctx, m.name) end }
 	end
 	site_mods[key] = m
 	return m

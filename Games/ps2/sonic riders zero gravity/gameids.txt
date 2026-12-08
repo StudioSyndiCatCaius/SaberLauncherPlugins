@@ -1,0 +1,3 @@
+# PS2 disc serials (SYSTEM.CNF)
+SLUS-21642
+SLES-54915

@@ -1,0 +1,6 @@
+# Wii disc IDs (6 characters), every region
+R8PE01
+R8PP01
+R8PJ01
+R8PK01
+R8PC01

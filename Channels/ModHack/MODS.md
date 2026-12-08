@@ -10,6 +10,7 @@ Games/<platform>/<game>/
     game.ini             name, description, image (optional)
     thumbnail.png        game art, 16:9 (optional; also preview.* / cover.*)
     presets.ini          Mods-menu presets for its soft mods (optional, Saber's format)
+    <site>.ini           the game on a mod site, e.g. gamebanana.ini (optional; "Mod sites" below)
     preconfig.lua        Saber's setup for the game (not ModHack's: Games/README.md)
     mods/soft/<Mod>/     soft mods
     mods/hard/<Mod>/     hard mods
@@ -177,13 +178,32 @@ site that covers it, which opens the site's mods with its categories, a search b
 pages loading as you scroll. Picking a mod shows its page (pictures, description, files) with the usual
 Install / Remove / Web page.
 
+Which games a site covers is game data, kept in the game's folder like everything else: a
+`<site>.ini` named after the site script (`gamebanana.ini` for `sites/gamebanana.lua`) next to its
+`gameids.txt` and `game.ini`, which give the game's ids, name, description and art.
+
+```ini
+; Games/switch/mario kart 8 deluxe/gamebanana.ini
+; the game's number on the site (gamebanana.com/games/6507)
+id = 6507
+; optional, else by platform (installers.lua)
+method = layeredfs
+; optional layout hints, comma lists: romfs_dirs, disc_dirs, twins
+romfs_dirs = Audio, Course, Driver, Kart, UI
+```
+
+Comments go on their own line (`;` or `#`); a value runs to the end of its line.
+
+The site script sees it as `game`: `game.site_id` (= `id`), `game.ids` (gameids.txt, in order),
+`game.platform`, `game.name`, plus every other key of the ini.
+
 A site only lists and downloads; ModHack installs, by platform (`installers.lua`), so the same few ways
 console mods are packed work for every site:
 
 - **Switch** (`layeredfs`, soft mod): ModHack finds the mod's `romfs/`, `exefs/` and `cheats/`
   folders anywhere in the download (`romfs/` at the top, inside a folder, in
   `atmosphere/contents/<title id>/`...). A mod shipped without the `romfs/` folder around the game's
-  folders is found from the site game's `romfs_dirs`. Several alternative versions in one download
+  folders is found from the game's `romfs_dirs`. Several alternative versions in one download
   (one per character it replaces...) are offered as a list; a `romfs/` folder and an `exefs/` folder
   that go together are installed together. The result is a soft mod in
   `APP/mods/switch/<Game>/<Mod>/` with a `mod.ini` and thumbnail from the site, so it shows in the
@@ -199,6 +219,11 @@ console mods are packed work for every site:
   `<track>.szs` gets a `_d` copy. Dolphin texture packs (`tex1_*.png` / `.dds`) go to `textures/`, which Saber
   links into Dolphin's `Load/Textures/<game id>/`. Homebrew Channel mods (a launcher in `apps/` + Gecko
   codes, like Project M) and save files are flagged as not installable.
+- **GameCube** (`textures`, soft mod): Dolphin texture packs (`tex1_*.png` / `.dds`) go to `textures/`,
+  which Saber links into Dolphin's `Load/Textures/<game id>/`. Mods that change the disc itself (xdelta
+  patches, files to rebuild the image with) are flagged as not installable yet.
+- **PS2, PSP, 3DS**: GameBanana's top games for them can be browsed (mod pages, Open web page), but
+  there's no install method yet, so Install says so.
 - **Cartridge platforms** (`patch`, hard mod): the download's `.ips` / `.bps` patches a game in the
   library, with the same Install to Game... popup as catalog hacks.
 
@@ -212,13 +237,8 @@ A site script returns a table:
 ```lua
 return {
 	name = "GameBanana",
-	games = {   -- the games it covers (merged into the catalog by platform + ids, or added)
-		{ platform = "switch", ids = { "0100152000022000" }, name = "Mario Kart 8 Deluxe",
-		  site_id = 6507,                 -- anything the functions below need
-		  description = "...", image = "https://...",            -- optional (16:9)
-		  method = "layeredfs",           -- optional, else by platform (installers.lua)
-		  romfs_dirs = { "Audio", "Course", "Driver", "Kart", "UI" } },  -- optional layout hint
-	},
+	-- the games come from the game folders' <site>.ini (above); a `games` list of the same fields
+	-- ({ platform, ids, name, site_id, ... }) still works for a site kept outside the catalog
 	sorts = { { id = "Generic_MostDownloaded", name = "Most downloaded" }, ... },  -- optional
 
 	list = function(s, game, q)          -- q = { page (1..), search, category, sort }

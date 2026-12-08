@@ -1,0 +1,5 @@
+# GameCube disc IDs (6 characters), every region
+GMSE01
+GMSP01
+GMSJ01
+GMSK01

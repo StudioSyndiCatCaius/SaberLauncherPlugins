@@ -12,7 +12,12 @@
 --                       plain game files (.szs, .brres...) get a Riivolution XML written for them; Dolphin
 --                       texture packs (tex1_*.png / .dds) go to textures/, which Saber links into Dolphin's
 --                       Load/Textures. Soft mod in APP/mods/wii/<Game>/<Mod>/, the game image is never changed.
+--   textures (GameCube) Dolphin texture packs (tex1_*.png / .dds) go to textures/, which Saber links into
+--                       Dolphin's Load/Textures/<game id>/ (soft mod in APP/mods/gc/<Game>/<Mod>/). Mods
+--                       that change the disc itself aren't supported yet and are flagged.
 --   patch (cartridges)  the download's .ips / .bps patches the ROM: a hard mod (ModHack's default_hard).
+--
+-- Platforms with no method (PS2, PSP, 3DS) can still be browsed; installing says it isn't supported yet.
 --
 -- A site's game entry may pick another method (`method = "layeredfs"`) and give layout hints
 -- (`romfs_dirs`: the game's top romfs folders, so a mod that ships them without the romfs/ folder
@@ -23,12 +28,13 @@ local I = {}
 I.BY_PLATFORM = {
 	switch = "layeredfs",
 	wii = "riivolution",
+	gc = "textures",
 	nes = "patch", snes = "patch", n64 = "patch", gb = "patch", gbc = "patch", gba = "patch", nds = "patch",
 	md = "patch", sms = "patch", gg = "patch", pce = "patch", a2600 = "patch",
 }
 
 -- method -> mod type (soft = kept apart from the game, hard = changes the game's files)
-I.TYPE = { layeredfs = "soft", riivolution = "soft", patch = "hard" }
+I.TYPE = { layeredfs = "soft", riivolution = "soft", textures = "soft", patch = "hard" }
 
 function I.method(platform, site_game)
 	return (site_game and site_game.method) or I.BY_PLATFORM[platform]
@@ -167,6 +173,8 @@ function I.check(method, paths, hints)
 		return { ok = true, text = #roots .. " versions to pick from", roots = roots }
 	elseif method == "riivolution" then
 		return I.riiv_check(paths, hints)
+	elseif method == "textures" then
+		return I.textures_check(paths)
 	elseif method == "patch" then
 		local n = 0
 		for _, p in ipairs(paths) do
@@ -583,6 +591,38 @@ function I.install_riivolution(ctx, name, site_game)
 	end
 	add_twins(ctx, ctx.mod_dir .. "/files", site_game and site_game.twins)
 	ctx.write(ctx.mod_dir .. "/riivolution/saber.xml", riiv_xml(name, code, false))
+end
+
+-- ---------------------------------------------------------------------------
+-- textures (GameCube)
+--
+-- Saber links a GameCube mod's textures/ into Dolphin's Load/Textures/<game id>/ when the game starts
+-- (mods.odin dolphin_texture_mods), so a download installs when it holds a Dolphin texture pack.
+-- Anything else (a whole disc image, an xdelta patch for it, files to rebuild the disc with) is flagged.
+
+function I.textures_check(paths)
+	local tex = texture_files(paths)
+	if #tex > 0 then return { ok = true, text = "Texture pack (" .. #tex .. " textures)" } end
+	for _, p in ipairs(paths) do
+		local ext = (p:match("%.([%w]+)$") or ""):lower()
+		if IMAGE_EXTS[ext] then return { ok = false, text = "A whole game image inside (add it to your library instead)" } end
+		if DELTA_EXTS[ext] then return { ok = false, text = "A patch for the whole disc image inside" } end
+		if ext == "gct" then return { ok = false, text = "Only Gecko codes inside" } end
+	end
+	return { ok = false, text = "No Dolphin texture pack inside (GameCube mods that change the disc aren't supported yet)" }
+end
+
+-- Copies the download's texture pack into the soft mod's textures/ folder.
+function I.install_textures(ctx, name)
+	local tex = texture_files(ctx.walk(ctx.files))
+	if #tex == 0 then
+		error(name .. " has no Dolphin texture pack (tex1_*.png / .dds) in it, and ModHack can only install " ..
+			"texture packs for GameCube games so far. Its web page may explain another way.")
+	end
+	for i, t in ipairs(tex) do
+		ctx.copy(ctx.files .. "/" .. t.from, ctx.mod_dir .. "/textures/" .. t.to)
+		if i % 50 == 0 then ctx.step() end
+	end
 end
 
 return I

@@ -1,0 +1,3 @@
+# 3DS product codes (CTR-P-xxxx)
+CTR-P-BALE
+CTR-P-BALP

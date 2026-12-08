@@ -1,0 +1,5 @@
+# GameCube disc IDs (6 characters), every region
+G8ME01
+G8MP01
+G8MJ01
+G8MK01

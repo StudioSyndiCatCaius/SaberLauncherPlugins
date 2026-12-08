@@ -16,6 +16,8 @@
 --                   card (see apply_keys / apply_firmware)
 --   actions         APPS > X > Eden Settings: console mode, speed limit, ...
 --   in_app_actions  Home button while a game runs > Eden Options: presses Eden's own hotkeys for you
+--   boot_error      why a game didn't start, for Saber's alert: no prod.keys before it starts, else
+--                   what Eden's log says (see boot_error below)
 --
 -- Eden's settings: <eden.exe folder>\user\config\qt-config.ini when it runs portable, else
 -- %APPDATA%\eden\config\qt-config.ini. Eden rewrites that file when it exits, so everything here is
@@ -180,7 +182,8 @@ end
 -- and DLC (...1xxx). Eden's External Content folders (Settings > General) load updates / DLC from a
 -- folder without installing them to NAND, so the game's folder is added to that list
 -- ([UI] Paths\external_content_dirs\<n>\path) when it holds any. Only ever adds; Eden skips folders
--- that are gone.
+-- that are gone. A game at the root of a drive is reached through a folder link instead
+-- (<eden data>\saber_drives\G, see content_dir).
 
 local EXT = "Paths\\external_content_dirs\\"
 
@@ -202,15 +205,41 @@ local function has_extra_content(dir, tid)
     return false
 end
 
+-- The folder to give Eden for `dir`: itself, or for a drive's root ("G:") a link to it, since Eden
+-- can't read a drive's root as an External Content folder (for "G:/" it logs that G: doesn't exist).
+local function content_dir(dir)
+    local letter = dir:match("^(%a):$")
+    if not letter then return dir end
+    local link = eden_dir() .. "\\saber_drives\\" .. letter:upper()
+    if not same_path(Link_Target(link), dir) then
+        Make_Dir(eden_dir() .. "\\saber_drives")
+        local ok, err = Link_Dir(link, dir .. "\\")
+        if not ok then
+            print("Eden content: " .. tostring(err))
+            return dir
+        end
+    end
+    return link
+end
+
 local function apply_content(ctx)
     local tid = (ctx.serial or ""):upper()
     local dir = (ctx.rom or ""):match("^(.*)[\\/][^\\/]+$")
-    if #tid ~= 16 or not dir or not has_extra_content(dir, tid) then return end
+    if #tid ~= 16 or not dir then return end
+    -- a drive's root: "G:" alone would be a path relative to this script's folder
+    local listed = dir:match("^%a:$") and dir .. "\\" or dir
+    if not has_extra_content(listed, tid) then return end
+    local want = content_dir(dir)
     local n = tonumber(Ini_Get(cfg(), "UI", EXT .. "size")) or 0
     for i = 1, n do
-        if same_path(unquote(Ini_Get(cfg(), "UI", EXT .. i .. "\\path")), dir) then return end
+        local have = unquote(Ini_Get(cfg(), "UI", EXT .. i .. "\\path"))
+        if same_path(have, want) then return end
+        if want ~= dir and same_path(have, dir) then -- the bare drive root, which Eden can't read
+            Ini_Set(cfg(), "UI", EXT .. i .. "\\path", (want:gsub("\\", "/")))
+            return
+        end
     end
-    Ini_Set(cfg(), "UI", { [EXT .. (n + 1) .. "\\path"] = dir:gsub("\\", "/"), [EXT .. "size"] = n + 1 })
+    Ini_Set(cfg(), "UI", { [EXT .. (n + 1) .. "\\path"] = (want:gsub("\\", "/")), [EXT .. "size"] = n + 1 })
 end
 
 -- ---------------------------------------------------------------------------
@@ -324,6 +353,143 @@ end
 
 local function on_off(b) return b and "On" or "Off" end
 
+-- ---------------------------------------------------------------------------
+-- Boot errors: why a game didn't start, shown in Saber's alert. Eden starts a new log each run
+-- (<eden data>\log\eden_log.txt, the last one moved to eden_log.txt.old.txt); while the game boots
+-- Saber asks every second, and closes Eden when a failure shows up (Eden would sit on its own
+-- error box, which a pad can't dismiss).
+
+local function log_path() return eden_dir() .. "\\log\\eden_log.txt" end
+
+-- Up to `n` bytes of a file from its start (or its end when `tail`), nil when it can't be read.
+local function read_part(path, n, tail)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local size = f:seek("end")
+    if tail and size > n then f:seek("set", size - n) else f:seek("set", 0) end
+    local s = f:read(n) or ""
+    f:close()
+    return s, size
+end
+
+-- The previous run's log, as it was before this start: until Eden replaces it, it is not this run's.
+local stale_size, stale_head
+
+local function remember_old_log()
+    stale_head, stale_size = read_part(log_path(), 512)
+end
+
+-- This run's log (its first 256 KiB and, when longer, its last 64 KiB), nil until Eden wrote it.
+local function this_run_log()
+    local head, size = read_part(log_path(), 256 * 1024)
+    if not head or head == "" then return nil end
+    if size == stale_size and head:sub(1, 512) == stale_head then return nil end
+    if size > 256 * 1024 then head = head .. "\n" .. (read_part(log_path(), 64 * 1024, true) or "") end
+    return head
+end
+
+local KEYS_HINT = "Put prod.keys and title.keys dumped from your own Switch in a USB drive's bios folder and "
+    .. "use Install BIOS. They must come from a Switch at least as up to date as the game."
+
+-- Eden's loader message (a Loader::ResultStatus text) in plainer words, with what to do about it.
+local function explain_loader(msg)
+    msg = msg:gsub("[%.,%s]+$", "")
+    local m = msg:lower()
+    if m:find("general keyfile") then
+        return "Eden has no prod.keys. " .. KEYS_HINT
+    elseif m:find("titlekey") or m:find("titlekek") or m:find("rights id") then
+        return "Eden has no title key for this game (" .. msg .. "). " .. KEYS_HINT
+    elseif m:find("key") then
+        return "Your keys can't decrypt this game (" .. msg .. "). " .. KEYS_HINT
+    elseif m:find("updates cannot be loaded directly") or m:find("not an application") then
+        return "This file is an update or DLC, not the game itself. Play the base game; keep its "
+            .. "update and DLC files in the same folder."
+    elseif m:find("missing a program%-type nca") or m:find("contained no executable") then
+        return "This dump doesn't hold the game's program (" .. msg .. "). It may be incomplete, or "
+            .. "only an update / DLC."
+    elseif m:find("32%-bit") then
+        return "Eden can't play 32-bit Switch games."
+    elseif m:find("could not be found") or m:find("does not exist") then
+        return "Eden couldn't open the game's file. Check the drive it is on is still connected."
+    elseif m:find("bad header") or m:find("incorrect size") or m:find("bad bktr") then
+        return "The game's file looks damaged or incomplete (" .. msg .. "). Dump or copy it again."
+    end
+    return "Eden couldn't load the game: " .. msg
+end
+
+-- Eden's own message boxes that mean the game won't start (their captions, as ctx.windows lists
+-- them while it runs). Some never reach the log, and each one waits for a click.
+local function dialog_failure(windows)
+    for _, t in ipairs(windows or {}) do
+        if t == "Game Requires Firmware" then
+            return "This game needs Switch firmware, and Eden has none. Dump the firmware from your own "
+                .. "Switch, put its .nca files in a USB drive's bios folder and use Install BIOS."
+        elseif t == "Derivation Components Missing" then
+            return "Eden's keys are incomplete: it can't decrypt games with them. " .. KEYS_HINT
+        elseif t == "Firmware Corrupted" then
+            return "Eden's Switch firmware is damaged or incomplete. Dump it from your Switch again and "
+                .. "install it with Install BIOS."
+        elseif t == "Broken Vulkan Installation Detected" then
+            return "Eden couldn't start Vulkan on your graphics card. Update your graphics driver, or "
+                .. "switch Eden's renderer to OpenGL (open Eden from APPS: Settings > Graphics)."
+        elseif t:find("Error while initializing OpenGL", 1, true) then
+            return "Your graphics card or driver can't run Eden's OpenGL renderer. Update your graphics "
+                .. "driver, or switch Eden's renderer to Vulkan."
+        elseif t:find("Error while loading ROM", 1, true) then
+            -- the log has the details once Eden flushed it
+            return nil, true
+        end
+    end
+end
+
+local function no_firmware()
+    local reg = nand_dir() .. "\\system\\Contents\\registered"
+    return #List_Dir(reg) == 0
+end
+
+-- The last "<Critical>" line that isn't one of the stubbed-service asserts every game logs.
+local function last_critical(log)
+    local found
+    for line in log:gmatch("[^\r\n]+") do
+        if line:find("<Critical>", 1, true) and not line:find("unimplemented", 1, true) then found = line end
+    end
+    if found then found = found:gsub("^%[[^%]]*%]%s*", ""):gsub("^(%S+) <Critical> [^:]+:%d+:[^:]*: ", "%1: ") end
+    return found
+end
+
+-- What in this run's log says the game failed (nil = nothing). `ended`: Eden closed while the game
+-- was starting, so a fatal startup problem (memory) or its last critical error explains why.
+local function log_failure(log, ended, ctx)
+    local loader = log:match("Failed to load ROM %(Error ([^\r\n]-)%)!")
+    if loader then return explain_loader(loader) end
+    if log:find("Failed to obtain loader for", 1, true) then
+        return "Eden doesn't recognize this file as a Switch game (.nsp, .xci, .nca or .nro)."
+    end
+    if log:find("Invalid device index", 1, true) then
+        return "Eden had no graphics card selected. Saber picks the first one before the next start: try the game again."
+    end
+    local vk = log:match("Vulkan initiali[sz]ation failed[^\r\n]*")
+    if vk then
+        return "Eden couldn't start Vulkan on your graphics card (" .. vk .. "). Update your graphics "
+            .. "driver, or switch Eden's renderer to OpenGL (open Eden from APPS: Settings > Graphics)."
+    end
+    if log:find("Cannot execute instruction at unmapped address", 1, true) then
+        return "The game crashed while starting."
+    end
+    if not ended then return nil end
+    if log:find("Failed to allocate %d+ MiB of backing memory") then
+        return "Eden couldn't reserve the memory a Switch game needs (" .. (log:match("Failed to allocate (%d+ MiB)") or "4096 MiB")
+            .. ") all at once. Close other programs, or give Windows a bigger page file (Settings > System > About > "
+            .. "Advanced system settings > Performance > Virtual memory: a custom size of 16384 MB or more)."
+    end
+    local crit = last_critical(log)
+    if crit and (ctx.exit_code or 0) ~= 0 then
+        crit = crit:gsub("[%.!%s]+$", "")
+        return "Eden closed with an error before the game started. Its log says: " .. crit .. "."
+    end
+    return nil
+end
+
 return {
     name = "Eden",
     version = "0.2.1",
@@ -332,6 +498,39 @@ return {
     download = "https://stable.eden-emu.dev/v0.2.1/Eden-Windows-v0.2.1-amd64-clang-pgo.zip",
     exe = "eden.exe",
     args = "",
+
+    -- ctx.state: "start" (before Eden runs), "running" (while the game boots, ctx.windows = Eden's
+    -- window captions), "ended" (Eden closed while it booted, ctx.exit_code)
+    boot_error = function(ctx)
+        if ctx.state == "start" then
+            remember_old_log()
+            local homebrew = (ctx.rom or ""):lower():match("%.nro$")
+            if not homebrew and not Exists(eden_dir() .. "\\keys\\prod.keys") then
+                return "Eden needs your Switch's prod.keys to play this game. " .. KEYS_HINT
+            end
+            return nil
+        end
+        local log = this_run_log()
+        if not log and ctx.state == "ended" and ctx.exit_code == 3 then
+            -- it aborted before its log started: in practice the Switch's 4 GiB of RAM it couldn't get
+            return "Eden stopped while starting, before it wrote its log. Usually Windows couldn't give it the "
+                .. "4 GB of memory a Switch game needs all at once: close other programs, or give Windows a bigger "
+                .. "page file (Settings > System > About > Advanced system settings > Performance > Virtual memory)."
+        end
+        local why, load_box = dialog_failure(ctx.windows)
+        if not why and log then why = log_failure(log, ctx.state == "ended", ctx) end
+        if not why and load_box then
+            why = "Eden couldn't load the game. The file may be damaged, or need keys or firmware Eden doesn't have."
+        end
+        -- missing firmware can be behind a key, load or crash failure too
+        local vague = why and (why:find("keys", 1, true) or why:find("couldn't load", 1, true)
+            or why:find("closed with an error", 1, true) or why:find("crashed", 1, true))
+        if vague and not why:lower():find("firmware") and no_firmware() then
+            why = why .. " Eden has no Switch firmware installed, which games like Mario Kart 8 Deluxe need to get "
+                .. "past their opening: put your firmware's .nca files in a USB drive's bios folder and use Install BIOS."
+        end
+        return why
+    end,
 
     preconfig = function(ctx)
         if mine("controls", true) then apply_controls(false) end
@@ -342,6 +541,17 @@ return {
         apply_firmware()
         apply_mods(ctx)
         apply_content(ctx)
+        -- AMD's switchable-graphics Vulkan layer (older AMD drivers, on AMD + NVIDIA laptops) makes
+        -- vkEnumeratePhysicalDevices fail with VK_INCOMPLETE, so Eden finds no GPU at all. Bypassed for
+        -- Eden only (Saber undoes Set_Env when the session ends); no effect where that layer isn't installed.
+        Set_Env("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1")
+        -- after a start that saw no GPU, Eden keeps vulkan_device=-1 and never picks one again
+        local dev = tonumber(get("Renderer", "vulkan_device"))
+        if dev and dev < 0 then set("Renderer", { vulkan_device = 0 }) end
+        -- Last, right before Eden starts: it maps the Switch's 4 GiB of RAM as one pagefile-backed block,
+        -- which Windows refuses (rather than growing a small system-managed page file), and Eden aborts.
+        -- An ordinary commit of that size grows the page file first.
+        Ensure_Memory(6144)
     end,
 
     actions = function()

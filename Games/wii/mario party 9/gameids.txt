@@ -1,0 +1,6 @@
+# Wii disc IDs (6 characters), every region
+SSQE01
+SSQP01
+SSQJ01
+SSQK01
+SSQW01

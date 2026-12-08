@@ -1,0 +1,8 @@
+# 3DS product codes (CTR-P-xxxx)
+CTR-P-EGDE
+CTR-P-EGDP
+CTR-P-EGDJ
+CTR-P-EGDK
+CTR-P-EAAE
+CTR-P-EAAP
+CTR-P-EAAJ

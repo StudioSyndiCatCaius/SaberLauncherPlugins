@@ -8,6 +8,7 @@ Games/<platform>/<Game>/
     game.ini         name, description, image (optional; ModHack's game page)
     thumbnail.png    16:9 art (optional; also preview.* / cover.*)
     presets.ini      Mods-menu presets for its soft mods (optional)
+    gamebanana.ini   the game on GameBanana: id = <its number there> (optional; ModHack browses it)
     preconfig.lua    Saber's setup before the game starts (optional, below)
     mods/soft/<Mod>/ ModHack catalog: soft mods (Channels/ModHack/MODS.md)
     mods/hard/<Mod>/ ModHack catalog: hard mods
