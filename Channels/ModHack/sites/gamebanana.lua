@@ -29,6 +29,10 @@ end
 
 local function name_of(t) return type(t) == "table" and type(t._sName) == "string" and t._sName or nil end
 
+-- GameBanana hides content-rated mods (nudity, sexual themes...) behind a warning: "hide" / "warn".
+-- ModHack's NSFW filter leaves them out.
+local function adult(r) return type(r._sInitialVisibility) == "string" and r._sInitialVisibility ~= "show" end
+
 local function check(d)
 	if type(d) ~= "table" then error("GameBanana sent something unexpected", 0) end
 	if d._sErrorCode then error("GameBanana: " .. tostring(d._sErrorCode), 0) end
@@ -66,6 +70,12 @@ return {
 		return out
 	end,
 
+	-- how many mods the game has (ModHack's tile bubble; adult-only ones included, GameBanana can't say)
+	count = function(s, game)
+		local d = check(s.json(API .. "Mod/Index?_nPage=1&_nPerpage=1&_aFilters%5BGeneric_Game%5D=" .. game.site_id))
+		return type(d._aMetadata) == "table" and tonumber(d._aMetadata._nRecordCount) or nil
+	end,
+
 	-- q = { page (1..), search, category (id or nil), sort (id or nil) }
 	list = function(s, game, q)
 		local url = API .. "Mod/Index?_nPage=" .. q.page .. "&_nPerpage=" .. PER_PAGE ..
@@ -88,6 +98,7 @@ return {
 					likes = tonumber(r._nLikeCount),
 					url = r._sProfileUrl,
 					files = r._bHasFiles ~= false,
+					nsfw = adult(r),
 				}
 			end
 		end
@@ -124,6 +135,7 @@ return {
 			homepage = d._sProfileUrl,
 			updated = tonumber(d._tsDateUpdated) or tonumber(d._tsDateModified),
 			files = files,
+			nsfw = adult(d),
 		}
 	end,
 

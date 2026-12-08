@@ -31,6 +31,11 @@
 -- downloaded mod is installed is ModHack's, by platform (installers.lua): Switch mods are found in any
 -- of the usual layouts and installed as soft mods, Wii mods become Riivolution patches (soft mods Dolphin
 -- applies at boot), cartridge hacks patch the ROM as hard mods.
+-- DEG Mods (sites/degmods.lua, Nostr over WebSocket) adds the PC games it has mods for (discover());
+-- PC mods are copied into the game's folder as hard mods (installers.lua pcfiles).
+-- Adult-only mods (site items / details marked nsfw) are filtered by the NSFW dropdown (Hide NSFW / Show All /
+-- Show Only NSFW; 18+ prompt, SAVE_DIR/settings.ini); Hide mod drops a mod from the lists (SAVE_DIR/hidden.txt,
+-- HIDDEN tab to unhide).
 -- .7z / .rar downloads are unpacked by 7-Zip (if installed; else 7zr.exe on request) or Windows' tar.
 
 local K = dofile(CHANNEL_DIR .. "/modkit.lua")
@@ -83,7 +88,14 @@ local sites = {}      -- sites/*.lua: { id, name, def }
 local site_mods = {}  -- mod key -> a site mod opened this session
 local browse = nil    -- the site browser page: { src, g, items, page, more, loading, gen, search, typed, sort, cat, cats, subs, open }
 local tasks = {}      -- background coroutines (site calls): { co, done }
+local counts = nil    -- site mod counts for the tiles: "<site>/<site game id>" -> { n, t } (cache/counts.txt, a day)
+local counting, count_failed = false, {}
 local file_pick = nil -- site mod whose "Which file?" menu is open
+local nsfw_mode = "hide" -- adult-only mods: "hide" (default) | "all" | "only" (settings.ini nsfw=)
+local drop = nil         -- the open dropdown: { id, r (its button), items, cur, pick }
+local hidden = {}       -- mod key -> { name, game (catalog key), art }: mods the player hid (hidden.txt)
+local SETTINGS = SAVE_DIR .. "/settings.ini"
+local HIDDEN = SAVE_DIR .. "/hidden.txt"
 
 local has_library = Library_Games ~= nil
 
@@ -204,11 +216,37 @@ local function html_text(s)
 	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- What a site script's functions get as `s` (MODS.md, sites).
-local SITE_CTX = {
-	get = web_get, json = web_json, encode = encode, html_text = html_text,
-	log = function(text) saber.log("ModHack site: " .. tostring(text)) end,
-}
+-- A WebSocket request / answer (in a coroutine, waits; Saber's Ws_Exchange, opts as there): the messages
+-- the server sent. On failure raises, or with opts.partial returns what did arrive and the error.
+local function web_ws(url, send, opts)
+	if not Ws_Exchange then error("This needs a newer Saber (Ws_Exchange). Update Saber and try again.", 0) end
+	local res = nil
+	Ws_Exchange(url, send, function(ok, a, b) res = { ok = ok, a = a, b = b } end, opts)
+	res = wait_for(function() return res end)
+	if res.ok then return res.a end
+	if opts and opts.partial then return res.b or {}, tostring(res.a) end
+	error("Couldn't reach " .. url .. " (" .. tostring(res.a) .. ")", 0)
+end
+
+-- What a site script's functions get as `s` (MODS.md, sites); one per site (its cache folder).
+local function site_ctx(site)
+	if site.ctx then return site.ctx end
+	local dir = CACHE .. "/sites/" .. site.id
+	site.ctx = {
+		get = web_get, json = web_json, ws = web_ws, decode = Json_Decode, encode = encode, html_text = html_text,
+		step = K.step,
+		-- small files of the site's own, kept between sessions (SAVE_DIR/cache/sites/<site>/<name>)
+		cache_read = function(name) return K.read(dir .. "/" .. safe(name)) end,
+		cache_write = function(name, text) return K.write(dir .. "/" .. safe(name), text) end,
+		cache_age = function(name) -- seconds since it was written, nil = none
+			local t = K.read(dir .. "/" .. safe(name) .. ".time")
+			return t and (os.time() - (tonumber(t) or 0)) or nil
+		end,
+		cache_stamp = function(name) return K.write(dir .. "/" .. safe(name) .. ".time", tostring(os.time())) end,
+		log = function(text) saber.log("ModHack " .. site.id .. ": " .. tostring(text)) end,
+	}
+	return site.ctx
+end
 
 -- Runs fn in a coroutine resumed every frame (pump_tasks); done(ok, result_or_error) when it ends.
 local function spawn(fn, done)
@@ -260,6 +298,61 @@ local function save_registry()
 end
 
 -- ---------------------------------------------------------------------------
+-- the player's choices: the NSFW filter (settings.ini) and hidden mods (hidden.txt: key \t name \t game \t art)
+
+local function load_prefs()
+	local t = K.ini_parse(K.read(SETTINGS) or "")
+	nsfw_mode = (t.nsfw == "all" or t.nsfw == "1") and "all" or t.nsfw == "only" and "only" or "hide"
+	hidden = {}
+	for line in (K.read(HIDDEN) or ""):gmatch("[^\r\n]+") do
+		local key, name, game, art = line:match("^([^\t]+)\t([^\t]*)\t?([^\t]*)\t?([^\t]*)")
+		if key then hidden[key] = { name = name, game = game, art = art ~= "" and art or nil } end
+	end
+end
+
+local function save_hidden()
+	local keys = {}
+	for k in pairs(hidden) do keys[#keys + 1] = k end
+	table.sort(keys)
+	local out = {}
+	for _, k in ipairs(keys) do
+		local h = hidden[k]
+		out[#out + 1] = table.concat({ k, h.name or "", h.game or "", h.art or "" }, "\t"):gsub("[\r\n]", " ")
+	end
+	K.write(HIDDEN, table.concat(out, "\n") .. "\n")
+end
+
+local function set_nsfw(mode)
+	nsfw_mode = mode
+	K.write(SETTINGS, "; ModHack's settings\r\n; nsfw = hide | all | only\r\nnsfw=" .. mode .. "\r\n")
+end
+
+-- Something marked adult only (or not) passes the NSFW filter.
+local function nsfw_ok(adult)
+	if nsfw_mode == "all" then return true end
+	if nsfw_mode == "only" then return adult and true or false end
+	return not adult
+end
+
+local function is_hidden(key) return hidden[key] ~= nil end
+
+local function hide_mod(m)
+	hidden[m.key] = { name = m.name, game = m.game and m.game.key or "", art = type(m.art) == "string" and m.art or nil }
+	save_hidden()
+end
+
+local function unhide_mod(key)
+	hidden[key] = nil
+	save_hidden()
+end
+
+-- A site list item is shown: not hidden, and passes the NSFW filter.
+local function item_shown(it, key)
+	if not nsfw_ok(it.nsfw) then return false end
+	return not hidden[key]
+end
+
+-- ---------------------------------------------------------------------------
 -- library
 
 local function refresh_library()
@@ -278,6 +371,8 @@ local function matches(g, e)
 		local v = keys[i]
 		if v and v ~= "" and g.ids[v:lower()] then return true end
 	end
+	-- a site game's name, punctuation aside (g.norm: attach_site_game)
+	if g.norm and e.title and e.title ~= "" and g.norm[(e.title:lower():gsub("[^%w]", ""))] then return true end
 	return false
 end
 
@@ -342,6 +437,61 @@ local function badge(m)
 	if st == "installed" then return "Installed" end
 	if st == "local" then return "On this PC" end
 	return m.type == "hard" and "HARD" or "SOFT"
+end
+
+-- ---------------------------------------------------------------------------
+-- mod counts for the game tiles' bubbles
+
+local COUNTS = CACHE .. "/counts.txt"
+local COUNT_TTL = 24 * 3600
+
+local function load_counts()
+	counts = {}
+	local now = os.time()
+	for line in (K.read(COUNTS) or ""):gmatch("[^\r\n]+") do
+		local key, n, t = line:match("^([^\t]+)\t(%d+)\t(%d+)$")
+		if key and now - tonumber(t) < COUNT_TTL then counts[key] = { n = tonumber(n), t = tonumber(t) } end
+	end
+end
+
+local function save_counts()
+	local out = {}
+	for key, c in pairs(counts) do out[#out + 1] = key .. "\t" .. c.n .. "\t" .. c.t end
+	table.sort(out)
+	K.write(COUNTS, table.concat(out, "\n") .. "\n")
+end
+
+-- Asks the site (its optional count(s, game)) for the game's number of mods, one game at a time.
+local function want_count(src, key)
+	if counting or count_failed[key] then return end
+	counting = true
+	spawn(function() return src.site.def.count(site_ctx(src.site), src.game) end, function(ok, n)
+		counting = false
+		n = ok and tonumber(n) or nil
+		if not n then count_failed[key] = true return end
+		counts[key] = { n = math.floor(n), t = os.time() }
+		save_counts()
+	end)
+end
+
+-- How many mods the game has that the NSFW filter lets through, as far as known yet: the catalog's,
+-- a site's count given with its game (DEG Mods: count + adult), else the site's count() (GameBanana:
+-- one small request per game drawn, cached a day; it can't tell adult ones, so "only" skips it).
+local function mod_count(g)
+	if not counts then load_counts() end
+	local n = nsfw_mode == "only" and 0 or #g.mods
+	for _, x in ipairs(g.sites or {}) do
+		local sg = x.game
+		if tonumber(sg.count) then
+			local all, adult = tonumber(sg.count), tonumber(sg.adult) or 0
+			n = n + (nsfw_mode == "all" and all or nsfw_mode == "only" and adult or all - adult)
+		elseif nsfw_mode ~= "only" and type(x.site.def.count) == "function" then
+			local key = x.site.id .. "/" .. tostring(sg.site_id or sg.name)
+			local c = counts[key]
+			if c then n = n + c.n else want_count(x, key) end
+		end
+	end
+	return n
 end
 
 local function installed_count(g)
@@ -497,6 +647,58 @@ end
 -- own ids / name / art plus the ini's fields (`id` = the game's number on the site, site_id in the
 -- site script). A site's own `games` list (optional) is merged by platform + an id in common (or the
 -- same name), else added as a new game. g.sites = { {site, game = the site's entry} }.
+
+-- A game name for matching: lower case, letters and digits only ("Fallout: New Vegas" = "falloutnewvegas").
+local function norm_name(s) return (tostring(s or ""):lower():gsub("[^%w]", "")) end
+
+-- One game of a site (its `games` list or discover()) into the catalog: merged with the catalog game of the
+-- same platform and an id in common or the same name, else added. sg.nsfw marks a game whose mods are all
+-- adult only (hidden while the NSFW filter is on). A site entry for the same game replaces the old one.
+local function attach_site_game(site, sg)
+	local plat = tostring(sg.platform or ""):lower()
+	local ids = {}
+	for _, id in ipairs(sg.ids or {}) do ids[tostring(id):lower()] = true end
+	local name = sg.name and norm_name(sg.name) or nil
+	local g = nil
+	for _, have in ipairs(games) do
+		if have.platform == plat then
+			for id in pairs(ids) do if have.ids[id] then g = have end end
+			if not g and name and name ~= "" and norm_name(have.name) == name then g = have end
+		end
+		if g then break end
+	end
+	-- a site that couldn't tell the platform (sg.guess: a DEG Mods post with no console named) merges
+	-- with the game of that name on whichever platform the catalog has it, so it isn't listed twice
+	if not g and sg.guess and name and name ~= "" then
+		for _, have in ipairs(games) do
+			if norm_name(have.name) == name or (have.norm and have.norm[name]) then g = have break end
+		end
+	end
+	if not g and plat ~= "" and sg.name then
+		local folder = K.clean_name(sg.name)
+		g = { key = plat .. "/" .. folder, platform = plat, folder = folder, name = sg.name, description = "",
+			ids = {}, mods = {}, files = {}, nsfw = sg.nsfw and true or nil }
+		games[#games + 1] = g
+	end
+	if not g then return end
+	for id in pairs(ids) do g.ids[id] = true end
+	if name and name ~= "" then
+		g.norm = g.norm or {}
+		g.norm[name] = true
+	end
+	if not sg.nsfw then g.nsfw = nil end
+	if g.description == "" and sg.description then g.description = sg.description end
+	g.art = g.art or sg.image
+	g.sites = g.sites or {}
+	for _, x in ipairs(g.sites) do
+		if x.site == site and (x.game == sg or (x.game.name and x.game.name == sg.name)) then
+			x.game = sg
+			return
+		end
+	end
+	g.sites[#g.sites + 1] = { site = site, game = sg }
+end
+
 local function attach_sites()
 	for _, site in ipairs(sites) do
 		for _, g in ipairs(games) do
@@ -510,33 +712,28 @@ local function attach_sites()
 				g.sites[#g.sites + 1] = { site = site, game = sg }
 			end
 		end
-		for _, sg in ipairs(type(site.def.games) == "table" and site.def.games or {}) do
-			local plat = tostring(sg.platform or ""):lower()
-			local ids = {}
-			for _, id in ipairs(sg.ids or {}) do ids[tostring(id):lower()] = true end
-			local g = nil
-			for _, have in ipairs(games) do
-				if have.platform == plat then
-					for id in pairs(ids) do if have.ids[id] then g = have end end
-					if not g and sg.name and have.name:lower() == tostring(sg.name):lower() then g = have end
+		for _, sg in ipairs(type(site.def.games) == "table" and site.def.games or {}) do attach_site_game(site, sg) end
+		for _, sg in ipairs(site.found or {}) do attach_site_game(site, sg) end
+	end
+end
+
+-- Games a site found itself (its discover(), run in the background at every refresh): merged like its
+-- `games` list. Runs again when the answer comes after the catalog was ready.
+local function discover_sites()
+	for _, site in ipairs(sites) do
+		if type(site.def.discover) == "function" and not site.discovering and Online() then
+			site.discovering = true
+			spawn(function() return site.def.discover(site_ctx(site)) end, function(ok, list)
+				site.discovering = false
+				if not ok or type(list) ~= "table" then
+					saber.log("ModHack: " .. site.name .. " games: " .. tostring(list))
+					return
 				end
-				if g then break end
-			end
-			if not g and plat ~= "" and sg.name then
-				local folder = K.clean_name(sg.name)
-				g = { key = plat .. "/" .. folder, platform = plat, folder = folder, name = sg.name, description = "",
-					ids = {}, mods = {}, files = {} }
-				games[#games + 1] = g
-			end
-			if g then
-				for id in pairs(ids) do g.ids[id] = true end
-				if g.description == "" and sg.description then g.description = sg.description end
-				g.art = g.art or sg.image
-				g.sites = g.sites or {}
-				local have = false
-				for _, x in ipairs(g.sites) do if x.site == site and x.game == sg then have = true end end
-				if not have then g.sites[#g.sites + 1] = { site = site, game = sg } end
-			end
+				site.found = list
+				if state ~= "ready" then return end -- loading_done merges them
+				for _, sg in ipairs(list) do attach_site_game(site, sg) end
+				table.sort(games, function(a, b) return a.name:lower() < b.name:lower() end)
+			end)
 		end
 	end
 end
@@ -688,6 +885,7 @@ local function refresh()
 	state = "loading"
 	pending = pending + 1 -- held until every source has been started
 	for _, src in ipairs(load_sources()) do fetch_source(src) end
+	discover_sites()
 	loading_done()
 end
 
@@ -858,8 +1056,23 @@ end
 -- Unpacks a downloaded archive into dest (in a coroutine): .zip with Saber's Unzip; .7z / .rar with
 -- 7-Zip, Windows' own tar.exe (.rar), or 7zr.exe, which ModHack offers to fetch from 7-zip.org.
 -- Anything else is copied in as it is. -> true when it was an archive.
+-- A download whose name says nothing (Blossom links are a bare hash) is told by its first bytes.
+local ARCHIVE_MAGIC = { { "PK\3\4", "zip" }, { "7z\188\175\39\28", "7z" }, { "Rar!\26\7", "rar" } }
+
 local function unpack(archive, dest)
 	local ext = K.ext_of(archive)
+	if ext ~= "zip" and ext ~= "7z" and ext ~= "rar" then
+		local f = io.open(archive, "rb")
+		local head = f and f:read(8) or ""
+		if f then f:close() end
+		for _, m in ipairs(ARCHIVE_MAGIC) do
+			if head:sub(1, #m[1]) == m[1] then
+				local named = archive .. "." .. m[2]
+				if os.rename(archive, named) then archive, ext = named, m[2] end
+				break
+			end
+		end
+	end
 	Make_Dir(dest)
 	if ext == "zip" then
 		local ok, err = Unzip(archive, dest)
@@ -971,6 +1184,14 @@ local function make_ctx(m, stage, target, extra)
 		ctx.backups[#ctx.backups + 1] = path
 		return true
 	end
+	-- A file the mod adds to the game (not there before): Remove deletes it again. Nothing to record on a copy.
+	ctx.created = {}
+	ctx.track_new = function(path)
+		if ctx.is_copy or Exists(path) or ctx.created[path] then return true end
+		ctx.created[path] = true
+		ctx.created[#ctx.created + 1] = path
+		return true
+	end
 	-- Patches a file with an .ips / .bps (backs it up first).
 	ctx.patch = function(file, patch, out)
 		ctx.backup(out or file)
@@ -1029,9 +1250,11 @@ local function load_script(path)
 	return s
 end
 
+-- manifest.txt: "<game file>\t<its backup>" per replaced file, "<game file>\t" per added one.
 local function save_backups(m, ctx)
 	local lines = {}
 	for _, path in ipairs(ctx.backups) do lines[#lines + 1] = path .. "\t" .. ctx.backups[path] end
+	for _, path in ipairs(ctx.created) do lines[#lines + 1] = path .. "\t" end
 	local f = BACKUPS .. "/" .. safe(m.key) .. "/manifest.txt"
 	if #lines > 0 then K.write(f, table.concat(lines, "\n") .. "\n") end
 end
@@ -1224,8 +1447,10 @@ local function remove_job(m, how)
 		elseif how == "restore" then
 			local manifest = BACKUPS .. "/" .. safe(m.key) .. "/manifest.txt"
 			for line in (K.read(manifest) or ""):gmatch("[^\r\n]+") do
-				local orig, saved = line:match("^(.-)\t(.+)$")
-				if orig then
+				local orig, saved = line:match("^(.-)\t(.*)$")
+				if orig and saved == "" then -- a file the mod added
+					os.remove(orig)
+				elseif orig then
 					local c_ok, c_err = K.copy_file(saved, orig .. ".modhack")
 					if not c_ok then error(c_err) end
 					os.remove(orig)
@@ -1381,7 +1606,7 @@ local function site_mod(src, g, it)
 	local m = { key = key, game = g, src = src, id = it.id, name = name, folder = K.clean_name(name),
 		author = it.author or "", version = it.version or "", description = "", category = it.category,
 		type = I.TYPE[method] or "soft", method = method, files = {}, size = 0, sig = "", art = it.image,
-		homepage = it.url, meta = { ini = {}, script = {} }, downloads = {}, checks = {} }
+		homepage = it.url, meta = { ini = {}, script = {} }, downloads = {}, checks = {}, nsfw = it.nsfw and true or nil }
 	if m.folder == "" then m.folder = tostring(it.id) end
 	if method == "layeredfs" then
 		m.installer = { install = function(ctx) I.install_layeredfs(ctx, m.name, src.game.romfs_dirs) end }
@@ -1389,6 +1614,8 @@ local function site_mod(src, g, it)
 		m.installer = { install = function(ctx) I.install_riivolution(ctx, m.name, src.game) end }
 	elseif method == "textures" then
 		m.installer = { install = function(ctx) I.install_textures(ctx, m.name) end }
+	elseif method == "pcfiles" then
+		m.installer = { install = function(ctx) I.install_pcfiles(ctx, m.name) end }
 	end
 	site_mods[key] = m
 	return m
@@ -1399,7 +1626,7 @@ local function check_file(m, f)
 	local def = m.src.site.def
 	if not f or m.checks[f] ~= nil or not def.contents or not m.method then return end
 	m.checks[f] = false -- loading
-	spawn(function() return def.contents(SITE_CTX, m.src.game, f) end, function(ok, paths)
+	spawn(function() return def.contents(site_ctx(m.src.site), m.src.game, f) end, function(ok, paths)
 		if ok and type(paths) == "table" and #paths > 0 then
 			m.checks[f] = I.check(m.method, paths, I.hints(m.src.game))
 		else
@@ -1416,7 +1643,7 @@ local function load_details(m)
 		return
 	end
 	m.details = "loading"
-	spawn(function() return m.src.site.def.details(SITE_CTX, m.src.game, m.id) end, function(ok, d)
+	spawn(function() return m.src.site.def.details(site_ctx(m.src.site), m.src.game, m.id) end, function(ok, d)
 		if not ok or type(d) ~= "table" then
 			m.details, m.details_err = "failed", tostring(d)
 			return
@@ -1426,9 +1653,11 @@ local function load_details(m)
 		m.author, m.version = d.author or m.author, d.version or m.version
 		m.description, m.summary = d.description or "", d.summary
 		m.category = d.category or m.category
+		if d.nsfw then m.nsfw = true end
 		m.images = type(d.images) == "table" and d.images or {}
 		m.homepage = d.homepage or m.homepage
 		m.downloads = type(d.files) == "table" and d.files or {}
+		m.links = type(d.links) == "table" and d.links or {} -- downloads on file hosts ModHack can't fetch
 		m.updated = d.updated
 		-- the newest download is the mod's version: a newer one later shows the mod as Update
 		local f = m.downloads[1]
@@ -1488,6 +1717,17 @@ function install_site(m)
 		return
 	end
 	if #m.downloads == 0 then
+		local link = m.links and m.links[1]
+		local host = link and link:match("^https?://([^/]+)")
+		if host then
+			Dialog_Info(m.name .. " is downloaded from " .. host .. ", which ModHack can't fetch by itself. Open the download " ..
+				"in your browser? Afterwards, its page says how to install it.", { "Open the download", "Open its page", "Cancel" },
+				function(i)
+					if i == 1 then Open_Url(link) end
+					if i == 2 and m.homepage then Open_Url(m.homepage) end
+				end)
+			return
+		end
 		Dialog_Info(m.name .. " has no download on " .. m.src.site.name .. ": it's hosted somewhere else. Open its page?",
 			{ "Open web page", "Cancel" }, function(i) if i == 1 and m.homepage then Open_Url(m.homepage) end end)
 		return
@@ -1506,6 +1746,7 @@ local function browse_fetch(reset)
 	if reset then
 		b.gen = b.gen + 1
 		b.items, b.page, b.more, b.total, b.err, b.loading = {}, 0, true, nil, nil, false
+		b.hidden_n, b.nsfw_n = 0, 0
 		Gui_Select("b_grid", 1)
 	end
 	if b.loading or not b.more then return end
@@ -1518,7 +1759,7 @@ local function browse_fetch(reset)
 	local def = b.src.site.def
 	local sort = type(def.sorts) == "table" and def.sorts[b.sort] or nil
 	local q = { page = page, search = b.search, category = b.cat, sort = sort and sort.id }
-	spawn(function() return def.list(SITE_CTX, b.src.game, q) end, function(ok, res)
+	spawn(function() return def.list(site_ctx(b.src.site), b.src.game, q) end, function(ok, res)
 		if b.gen ~= gen then return end
 		b.loading = false
 		if not ok or type(res) ~= "table" then
@@ -1526,9 +1767,19 @@ local function browse_fetch(reset)
 			return
 		end
 		local items = type(res.items) == "table" and res.items or {}
-		for _, it in ipairs(items) do b.items[#b.items + 1] = it end
+		for _, it in ipairs(items) do
+			if item_shown(it, site_key(b.src, b.g, it.id)) then
+				b.items[#b.items + 1] = it
+			elseif not nsfw_ok(it.nsfw) then
+				b.nsfw_n = b.nsfw_n + 1
+			else
+				b.hidden_n = b.hidden_n + 1
+			end
+		end
 		b.page, b.total = page, tonumber(res.total) or b.total
 		b.more = (res.more and #items > 0) and true or false
+		-- a page the filters emptied (or nearly): fetch on, the grid only asks near its end
+		if b.more and #b.items < 12 then browse_fetch(false) end
 	end)
 end
 
@@ -1539,7 +1790,7 @@ local function browse_cats(parent)
 	local key = parent or "top"
 	if not def.categories or b.cats[key] or not Online() then return end
 	b.cats[key] = "loading"
-	spawn(function() return def.categories(SITE_CTX, b.src.game, parent) end, function(ok, list)
+	spawn(function() return def.categories(site_ctx(b.src.site), b.src.game, parent) end, function(ok, list)
 		b.cats[key] = (ok and type(list) == "table") and list or {}
 	end)
 end
@@ -1569,7 +1820,7 @@ local function go_back()
 	if mod_page then
 		mod_page = nil
 		if browse then want_focus = "b_grid"
-		else want_focus = game_page and ("mods_" .. game_page.key) or (tab == 3 and "installed" or "games") end
+		else want_focus = game_page and ("mods_" .. game_page.key) or ({ "games", "games", "installed", "hidden" })[tab] end
 	elseif browse then
 		want_focus = "site_" .. browse.src_i
 		browse = nil
@@ -1777,8 +2028,21 @@ local function tile_h(w, cols, gap) return ((w - gap * (cols - 1)) / cols - 14) 
 -- ---------------------------------------------------------------------------
 -- pages
 
+-- The "every platform" tile beside the console icons: four squares, like Saber's GAMES rail.
+local function all_tile(x, y, s)
+	Draw_Rect(x, y, s, s, Gui_Alpha("accent", 46), math.floor(s * 0.3))
+	Draw_Outline(x, y, s, s, Gui_Alpha("accent", 120), 1.5, math.floor(s * 0.3))
+	local q = math.floor(s * 0.22)
+	for k = 0, 3 do
+		local sx = x + s / 2 + (k % 2 == 0 and (-q - 2) or 2)
+		local sy = y + s / 2 + (k < 2 and (-q - 2) or 2)
+		Draw_Rect(sx, sy, q, q, "accent", 2)
+	end
+end
+
 -- A row of a left filter column (platforms, a site's categories); depth > 0 = a subcategory.
-local function side_row(rr, st, text, count, on, depth)
+-- icon = a platform ("wii", "pc"...: Saber's console icon) or "all".
+local function side_row(rr, st, text, count, on, depth, icon)
 	depth = depth or 0
 	local active = st.selected and st.focused
 	if active then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Mix("panel", "accent", 0.3), 10)
@@ -1786,12 +2050,19 @@ local function side_row(rr, st, text, count, on, depth)
 	local x = rr.x + 20 + depth * 18
 	local size = depth > 0 and 17 or 19
 	if on then Draw_Rect(x - 16, rr.y + 13, 4, rr.h - 26, "accent", 2) end
+	if icon and Draw_Platform_Icon then -- older Saber: names only
+		local s = math.floor(rr.h * 0.62)
+		local iy = rr.y + math.floor((rr.h - s) / 2)
+		if icon == "all" then all_tile(x, iy, s) else Draw_Platform_Icon(icon, x, iy, s) end
+		x = x + math.floor(s * 1.6) + 10 -- the widest icon, so the names line up
+	end
 	Draw_Text_Fit(text, x, rr.y + (rr.h - size) / 2, rr.x + rr.w - x - 56, size, on and "text" or "muted")
 	if count then Draw_Text(tostring(count), rr.x + rr.w - 16, rr.y + (rr.h - 15) / 2, 15, "muted", "right") end
 	if active then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2, 10) end
 end
 
-local TABS = { "MY GAMES", "ALL GAMES", "INSTALLED" }
+local TABS = { "MY GAMES", "ALL GAMES", "INSTALLED", "HIDDEN" }
+local TAB_FOCUS = { "games", "games", "installed", "hidden" }
 
 local function header(r)
 	local logo, rest = Gui_Cut(r, "left", 260, 20)
@@ -1802,12 +2073,26 @@ local function header(r)
 	if changed then
 		tab, game_page, mod_page, browse = sel, nil, nil, nil
 		if pick then close_picker() end
-		want_focus = tab == 3 and "installed" or "games"
+		want_focus = TAB_FOCUS[tab]
 	end
 	local n = 0
 	for _ in pairs(registry) do n = n + 1 end
 	local line = state == "loading" and "Loading the catalog..." or (#games .. " games  ·  " .. n .. " installed")
+	for _, site in ipairs(sites) do
+		if site.discovering then line = line .. "  ·  " .. site.name .. "..." end
+	end
 	Draw_Text_Fit(line, info.x, info.y + 22, info.w, 15, "muted")
+end
+
+-- A game is listed by the NSFW filter: "hide" drops games whose mods are all adult only, "only" keeps
+-- the games a site knows has adult-only mods (site games with an `adult` count: DEG Mods).
+local function game_listed(g)
+	if nsfw_mode == "all" then return true end
+	if nsfw_mode == "hide" then return not g.nsfw end
+	for _, x in ipairs(g.sites or {}) do
+		if (tonumber(x.game.adult) or 0) > 0 then return true end
+	end
+	return false
 end
 
 local function shown_games()
@@ -1816,11 +2101,72 @@ local function shown_games()
 	for _, g in ipairs(games) do
 		if (not platform or g.platform == platform)
 			and (q == "" or g.name:lower():find(q, 1, true))
-			and (tab ~= 1 or #owned(g) > 0) then
+			and (tab ~= 1 or #owned(g) > 0) and game_listed(g) then
 			out[#out + 1] = g
 		end
 	end
 	return out
+end
+
+-- A dropdown: a button showing the current choice (items[cur]); pressing it lists the choices under it
+-- (drawn last by draw_dropdown, over the page). pick(i) runs when another one is chosen.
+local function dropdown(id, r, items, cur, pick)
+	local pressed, st = Gui_Button(id, r, tostring(items[cur] or ""), { size = 17, align = "left" })
+	local cx, cy = r.x + r.w - 22, r.y + r.h * 0.5
+	Draw_Line(cx - 6, cy - 3, cx, cy + 3, "muted", 2)
+	Draw_Line(cx, cy + 3, cx + 6, cy - 3, "muted", 2)
+	if pressed then
+		drop = { id = id .. "/drop", r = r, items = items, cur = cur, pick = pick }
+		Gui_Open(drop.id)
+	end
+	return st
+end
+
+local function draw_dropdown(w, h)
+	if not drop then return end
+	if not Gui_Is_Open(drop.id) then drop = nil return end
+	local row_h, pad = 46, 14
+	local dw = math.max(drop.r.w, 300)
+	local dh = #drop.items * (row_h + 4) + pad * 2
+	local x = math.min(drop.r.x, w - dw - 12)
+	local y = drop.r.y + drop.r.h + 6
+	if y + dh > h - 12 then y = math.max(12, drop.r.y - dh - 6) end
+	local open, content = Gui_Popup(drop.id, { x = x, y = y, w = dw, h = dh }, { dim = false })
+	if not open then return end
+	local d = drop
+	local picked = Gui_List(d.id .. "/list", content, #d.items, row_h, function(i)
+		return { text = tostring(d.items[i]), checked = i == d.cur }
+	end, { sel = d.cur })
+	Gui_Popup_End()
+	if picked then
+		Gui_Close(d.id)
+		drop = nil
+		if picked ~= d.cur then d.pick(picked) end
+	end
+end
+
+local NSFW_MODES = { "hide", "all", "only" }
+local NSFW_ITEMS = { "Hide NSFW", "Show All", "Show Only NSFW" }
+
+-- The NSFW filter's dropdown. Leaving "Hide NSFW" asks first (18+); a change refreshes an open site list.
+local function nsfw_button(id, r)
+	local cur = 1
+	for i, m in ipairs(NSFW_MODES) do if m == nsfw_mode then cur = i end end
+	dropdown(id, r, NSFW_ITEMS, cur, function(i)
+		local mode = NSFW_MODES[i]
+		local function apply()
+			set_nsfw(mode)
+			say(mode == "hide" and "Adult-only mods are hidden." or mode == "all" and "Adult-only mods are shown with the rest."
+				or "Only adult-only mods are shown.")
+			if browse then browse_fetch(true) end
+		end
+		if mode == "hide" or nsfw_mode ~= "hide" then return apply() end
+		Dialog_Info("Show adult-only (NSFW) mods?\n\nModHack hides every mod its site marks as adult only " ..
+			"(and DEG Mods mods whose title or tags say so) unless you choose otherwise. Only continue if you are 18 or older.",
+			{ "I'm 18+: " .. NSFW_ITEMS[i], "Keep them hidden" }, function(k)
+			if k == 1 then apply() end
+		end)
+	end)
 end
 
 local function platform_rows(list_for)
@@ -1881,24 +2227,60 @@ local function installed_page(body)
 	end
 end
 
+-- The mods the player hid (Hide on a mod's page); opening one leads to Unhide.
+local function hidden_page(body)
+	local list = {}
+	for key, h in pairs(hidden) do list[#list + 1] = { key = key, h = h } end
+	table.sort(list, function(a, b) return (a.h.name or a.key):lower() < (b.h.name or b.key):lower() end)
+	if #list == 0 then
+		empty_card(body, "No hidden mods", "Hide a mod from its page and it stops showing up in the lists. It comes back from here.")
+		return
+	end
+	local by_key = {}
+	for _, g in ipairs(games) do by_key[g.key] = g end
+	local cols = math.max(2, math.floor(body.w / 360))
+	local picked = Gui_Grid("hidden", body, #list, { cols = cols, cell_h = tile_h(body.w, cols, 18), gap = 18 }, function(i)
+		local it = list[i]
+		local g = by_key[it.h.game]
+		return { title = it.h.name ~= "" and it.h.name or it.key, image = it.h.art or (g and g.art) or nil,
+			sub = g and g.name or "", badge = "Hidden" }
+	end)
+	if picked then
+		local it = list[picked]
+		local m = mods_by[it.key] or site_mods[it.key] or installed_mod(it.key, { name = it.h.name })
+		if m then
+			open_mod(m)
+		else
+			Dialog_Info((it.h.name ~= "" and it.h.name or "This mod") .. " isn't in the catalog right now" ..
+				(state == "loading" and " (still loading)" or "") .. ". Unhide it anyway?", { "Unhide", "Cancel" }, function(i)
+				if i == 1 then unhide_mod(it.key) end
+			end)
+		end
+	end
+end
+
 local function list_page(body)
 	if tab == 3 then return installed_page(body) end
+	if tab == 4 then return hidden_page(body) end
 	local base = {}
-	for _, g in ipairs(games) do if tab ~= 1 or #owned(g) > 0 then base[#base + 1] = g end end
+	for _, g in ipairs(games) do if (tab ~= 1 or #owned(g) > 0) and game_listed(g) then base[#base + 1] = g end end
 	local rows = platform_rows(base)
-	local side, main = Gui_Cut(body, "left", 270, 24)
+	local side, main = Gui_Cut(body, "left", 320, 24)
 	Gui_Panel(side, { color = Gui_Alpha("panel", 190) })
 	Gui_Group("platforms", { trap = "y" })
 	local sp = Gui_List("platforms", Gui_Inset(side, 10), #rows, 50, function(i, rr, st)
 		local row = rows[i]
-		side_row(rr, st, row.text, row.count, row.on)
+		side_row(rr, st, row.text, row.count, row.on, 0, row.id or "all")
 	end)
 	Gui_Group_End()
 	if sp then platform = rows[sp].id end
 
 	local bar, rest = Gui_Cut(main, "top", 54, 14)
 	local ref_r, search_r = Gui_Cut(bar, "right", 220, 12)
+	local nsfw_r
+	nsfw_r, search_r = Gui_Cut(search_r, "right", 215, 12)
 	query = Gui_TextInput("search", search_r, query, "Search games")
+	nsfw_button("nsfw", nsfw_r)
 	if Gui_Button("refresh", ref_r, state == "loading" and "Refreshing..." or "Refresh catalog", { disabled = state == "loading" }) then
 		refresh_library()
 		refresh()
@@ -1936,6 +2318,8 @@ local function list_page(body)
 		if #g.mods > 0 or not g.sites then t.sub = t.sub .. "  ·  " .. #g.mods .. (#g.mods == 1 and " mod" or " mods") end
 		for _, src in ipairs(g.sites or {}) do t.sub = t.sub .. "  ·  " .. src.site.name end
 		if n > 0 then t.badge = n .. " installed" elseif tab ~= 1 and #owned(g) > 0 then t.badge = "In library" end
+		local c = mod_count(g)
+		if c > 0 then t.count = c end
 		return t
 	end)
 	if picked then open_game(list[picked]) end
@@ -1998,10 +2382,14 @@ local function game_view(body)
 		col:skip(10)
 	end
 	if #g.mods == 0 and #srcs > 0 then return end
+	local list = {}
+	for _, m in ipairs(g.mods) do if not is_hidden(m.key) and nsfw_ok(m.nsfw) then list[#list + 1] = m end end
 	local label = col:next(18)
-	Draw_Text(#srcs > 0 and "PICKED BY MODHACK" or "MODS", label.x, label.y, 14, "muted")
-	local picked = Gui_List("mods_" .. g.key, col:rest(), #g.mods, 92, function(i, rr, st) mod_row(g.mods[i], rr, st) end, { gap = 10 })
-	if picked then open_mod(g.mods[picked]) end
+	local head = #srcs > 0 and "PICKED BY MODHACK" or "MODS"
+	if #list < #g.mods then head = head .. "  ·  " .. (#g.mods - #list) .. " HIDDEN" end
+	Draw_Text(head, label.x, label.y, 14, "muted")
+	local picked = Gui_List("mods_" .. g.key, col:rest(), #list, 92, function(i, rr, st) mod_row(list[i], rr, st) end, { gap = 10 })
+	if picked then open_mod(list[picked]) end
 end
 
 -- The rows of a site browser's category column.
@@ -2055,14 +2443,18 @@ local function browse_view(body)
 	local bar
 	bar, rest = Gui_Cut(rest, "top", 54, 14)
 	local sorts = type(site.def.sorts) == "table" and site.def.sorts or {}
-	local search_r = bar
+	local nsfw_r, search_r = Gui_Cut(bar, "right", 215, 12)
+	nsfw_button("b_nsfw", nsfw_r)
+	bar = search_r
 	if #sorts > 0 then
 		local sort_r
 		sort_r, search_r = Gui_Cut(bar, "right", 270, 12)
-		if Gui_Button("b_sort", sort_r, sorts[b.sort].name, { size = 17 }) then
-			b.sort = b.sort % #sorts + 1
+		local names = {}
+		for i, so in ipairs(sorts) do names[i] = "Sort: " .. so.name end
+		dropdown("b_sort", sort_r, names, b.sort, function(i)
+			b.sort = i
 			browse_fetch(true)
-		end
+		end)
 	end
 	local text, changed, submitted = Gui_TextInput("b_search", search_r, b.typed, "Search " .. site.name)
 	if changed then b.typed, b.typed_at = text, Time() end
@@ -2079,6 +2471,8 @@ local function browse_view(body)
 		local s = b.total .. (b.total == 1 and " mod" or " mods")
 		if b.cat_name then s = s .. " in " .. b.cat_name end
 		if b.search ~= "" then s = s .. " matching \"" .. b.search .. "\"" end
+		if (b.nsfw_n or 0) > 0 then s = s .. "  ·  " .. b.nsfw_n .. (nsfw_mode == "only" and " not adult only, not shown" or " adult only, not shown") end
+		if (b.hidden_n or 0) > 0 then s = s .. "  ·  " .. b.hidden_n .. " hidden by you" end
 		if b.loading and #b.items > 0 then s = s .. "  ·  loading more..." end
 		Draw_Text_Fit(s, line.x, line.y, line.w, 16, "muted")
 	end
@@ -2145,6 +2539,26 @@ local function draw_file_menu()
 	end
 end
 
+-- Hide / Unhide on a mod's page. Hiding leaves the page (the mod is out of the lists now).
+local function toggle_hidden(m)
+	if is_hidden(m.key) then
+		unhide_mod(m.key)
+		say(m.name .. " shows in the lists again.")
+		return
+	end
+	hide_mod(m)
+	if browse then
+		local kept = {}
+		for _, it in ipairs(browse.items) do
+			if site_key(browse.src, browse.g, it.id) ~= m.key then kept[#kept + 1] = it end
+		end
+		browse.items = kept
+		browse.hidden_n = (browse.hidden_n or 0) + 1
+	end
+	say(m.name .. " is hidden. The HIDDEN tab brings it back.")
+	go_back()
+end
+
 local function mod_view(body)
 	local m = mod_page
 	local st = status(m)
@@ -2178,7 +2592,8 @@ local function mod_view(body)
 	local over = m.game.name:upper() .. "  ·  " .. platform_name(m.game.platform):upper()
 	if m.src then over = m.src.site.name:upper() .. "  ·  " .. m.game.name:upper() end
 	local col = page_head(main, over, m.name,
-		{ type_chip(m), status_chip(m), check and not check.ok and { "MAY NEED MANUAL INSTALL", "warn" } or nil })
+		{ type_chip(m), status_chip(m), check and not check.ok and { "MAY NEED MANUAL INSTALL", "warn" } or nil,
+			m.nsfw and { "ADULT ONLY", "warn" } or nil, is_hidden(m.key) and { "HIDDEN", "muted" } or nil })
 	local act = col:next(62)
 	if st == "busy" then
 		Gui_Panel(act, { color = Gui_Alpha("panel", 220) })
@@ -2198,6 +2613,7 @@ local function mod_view(body)
 		local weights = { 1.5 }
 		if can_remove then weights[#weights + 1] = 1 end
 		if web then weights[#weights + 1] = 1 end
+		weights[#weights + 1] = 0.8 -- Hide / Unhide
 		local cells = Gui_Split(act, "h", weights, 12)
 		if accent_button("act_main", cells[1], label) then install(m) end
 		local i = 2
@@ -2205,7 +2621,11 @@ local function mod_view(body)
 			if Gui_Button("act_remove", cells[i], "Remove") then remove(m) end
 			i = i + 1
 		end
-		if web and Gui_Button("act_web", cells[i], "Web page") then Open_Url(m.homepage) end
+		if web then
+			if Gui_Button("act_web", cells[i], "Web page") then Open_Url(m.homepage) end
+			i = i + 1
+		end
+		if Gui_Button("act_hide", cells[i], is_hidden(m.key) and "Unhide" or "Hide") then toggle_hidden(m) end
 	end
 	col:skip(4)
 	local note = m.type == "hard"
@@ -2339,6 +2759,7 @@ return {
 		os.remove(COPYING)
 		K.remove(STAGE)
 		load_registry()
+		load_prefs()
 		load_sites()
 		refresh_library()
 		refresh()
@@ -2363,6 +2784,7 @@ return {
 		toasts(w, h)
 		draw_picker(w, h)
 		draw_file_menu()
+		draw_dropdown(w, h)
 		if want_focus then
 			Gui_Focus(want_focus)
 			want_focus = nil

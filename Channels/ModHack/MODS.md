@@ -226,6 +226,12 @@ console mods are packed work for every site:
   there's no install method yet, so Install says so.
 - **Cartridge platforms** (`patch`, hard mod): the download's `.ips` / `.bps` patches a game in the
   library, with the same Install to Game... popup as catalog hacks.
+- **PC** (`pcfiles`, hard mod): the download's files are copied into a PC game's folder in the library
+  (Install to Game...). ModHack finds the download folder that lines up with the game folder (the one
+  whose entries match the most top-level names of the game: `Mods/`, `Data/`, `BepInEx/`...); with no
+  match it asks before copying the download into the game folder as it is. Loose readmes are skipped.
+  Every file it replaces is backed up and every file it adds is remembered, so Remove puts the game
+  back the way it was.
 
 Before downloading, ModHack checks what the newest file holds (when the site can list an archive's
 contents) and shows it on the mod's page: "romfs", "exefs + romfs", "Riivolution patch", "Texture
@@ -241,14 +247,21 @@ return {
 	-- ({ platform, ids, name, site_id, ... }) still works for a site kept outside the catalog
 	sorts = { { id = "Generic_MostDownloaded", name = "Most downloaded" }, ... },  -- optional
 
+	discover = function(s)               -- optional: games the site itself lists, fetched once per refresh
+		return { { platform, name, site_id, ids = { ... }, image, description, nsfw, adult, guess }, ... }
+	end,
+	count = function(s, game)            -- optional: how many mods the game has (the tile's bubble;
+		return 4532                      -- asked once per game shown, cached a day)
+	end,
 	list = function(s, game, q)          -- q = { page (1..), search, category, sort }
-		return { items = { { id, name, author, category, image, version, url, files = false? }, ... },
+		return { items = { { id, name, author, category, image, version, url, files = false?, nsfw }, ... },
 		         total = 4532, more = true }
 	end,
 	details = function(s, game, id)
 		return { name, author, version, category, summary, description, images = { url, ... },
-		         homepage, updated,
-		         files = { { id, name, size, url, date, version, description, flagged }, ... } }  -- newest first
+		         homepage, updated, nsfw,
+		         files = { { id, name, size, url, date, version, description, flagged }, ... },  -- newest first
+		         links = { url, ... } }  -- downloads on pages ModHack can't fetch (offered to open)
 	end,
 	categories = function(s, game, parent)  -- optional; parent = nil: the top ones
 		return { { id, name, count, more = has_subcategories }, ... }
@@ -260,6 +273,45 @@ return {
 ```
 
 The functions run in a coroutine and can wait: `s.get(url [, headers])` (body), `s.json(url [, headers])`,
-`s.encode(value)` (for a URL query), `s.html_text(html)` (plain paragraphs), `s.log(text)`. Raise an
+`s.ws(url, send [, opts])` (a WebSocket exchange through Saber's `Ws_Exchange`: sends the `send` strings,
+returns the replies; `opts` = `{ stop = { text, ... }, count, timeout, partial = true }`, with `partial`
+it returns `replies, err` instead of raising), `s.step()` (yield one frame in a long loop),
+`s.decode(json)`, `s.encode(value)` (for a URL query), `s.html_text(html)` (plain paragraphs),
+`s.cache_read(name)` / `s.cache_write(name, text)` / `s.cache_stamp(name)` / `s.cache_age(name)`
+(seconds since stamped, nil = never; files in `SAVE_DIR/cache/sites/<site>/`), `s.log(text)`. Raise an
 error to fail; the player sees the message. Installed site mods are listed in `installed.txt` under
 `@<site>/<platform>/<game id>/<mod id>`; a newer file on the site shows the mod as **Update**.
+
+### Games a site lists itself (`discover`)
+
+A site that isn't tied to the catalog's game folders (DEG Mods: Nostr events, any PC game) returns its
+games from `discover`. Each is merged with a catalog game of the same platform and id or name, else
+added as a new game. A game whose mods are all adult-only is marked `nsfw`; `adult` = how many of its
+mods are adult only (the games **Show Only NSFW** lists); `count` = how many mods it has (the bubble
+on the game's tile, without asking `count()`). `guess = true` says the site couldn't tell the
+platform (a DEG Mods post with no console named is taken as PC): such a game merges with the game of
+the same name on any platform, so Fire Emblem Engage from DEG Mods joins the catalog's Switch game
+instead of being listed twice, and its mods install the Switch way.
+
+### Adult content and hidden mods
+
+The **NSFW** dropdown next to the search box picks **Hide NSFW** (the default: adult-only mods and games
+with nothing else are never shown), **Show All**, or **Show Only NSFW** (only adult-only mods, and only
+games a site knows have some). Leaving Hide NSFW asks first (18+). The choice is kept in
+`SAVE_DIR/settings.ini` (`nsfw = hide | all | only`). A site marks them with `nsfw = true` on list items, details and
+discovered games. GameBanana does it from the mod's content rating (`_sInitialVisibility` "warn" /
+"hide"); DEG Mods from the mod's `content-warning` tag, its NSFW flag, and words in the title and tags. DEG
+Mods also applies degmods.com's own moderation: its blocked-mods list, its excluded tags, its admin's
+mute list, and a few tags that are never shown at all, NSFW or not.
+
+**Hide mod** on a mod's page takes it out of every list (a game page shows "N HIDDEN"); the **HIDDEN**
+tab lists hidden mods and can unhide them. Hidden mods are kept in `SAVE_DIR/hidden.txt`.
+
+### DEG Mods (`sites/degmods.lua`)
+
+degmods.com keeps its mods as Nostr events (kind 31142, and the older kind 30402 posts tagged
+`GameMod`). The script reads them over WebSocket from `brs.degmods.com` (falling back to `nos.lol` /
+`relay.primal.net`), paging past the relays' 500-event cap, and caches them for 3 hours. Direct file
+links (Blossom, GitHub, Dropbox, pixeldrain, archive.org...) are offered as files to install; links to
+pages (Mega, Google Drive, Nexus...) are listed as links to open. A mod's page links to
+`degmods.com/mod/<naddr>`.

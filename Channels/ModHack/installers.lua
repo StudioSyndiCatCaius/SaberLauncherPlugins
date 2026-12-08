@@ -16,6 +16,10 @@
 --                       Dolphin's Load/Textures/<game id>/ (soft mod in APP/mods/gc/<Game>/<Mod>/). Mods
 --                       that change the disc itself aren't supported yet and are flagged.
 --   patch (cartridges)  the download's .ips / .bps patches the ROM: a hard mod (ModHack's default_hard).
+--   pcfiles (PC)        the download's files go into the game's folder (a hard mod: Install to Game...).
+--                       Most PC mods are laid out like the game folder ("Data/...", "bin/x64/..."), so the
+--                       folder in the download whose entries match the game folder's own is copied over it;
+--                       replaced files are backed up and added ones recorded, so Remove undoes it.
 --
 -- Platforms with no method (PS2, PSP, 3DS) can still be browsed; installing says it isn't supported yet.
 --
@@ -31,10 +35,11 @@ I.BY_PLATFORM = {
 	gc = "textures",
 	nes = "patch", snes = "patch", n64 = "patch", gb = "patch", gbc = "patch", gba = "patch", nds = "patch",
 	md = "patch", sms = "patch", gg = "patch", pce = "patch", a2600 = "patch",
+	pc = "pcfiles",
 }
 
 -- method -> mod type (soft = kept apart from the game, hard = changes the game's files)
-I.TYPE = { layeredfs = "soft", riivolution = "soft", textures = "soft", patch = "hard" }
+I.TYPE = { layeredfs = "soft", riivolution = "soft", textures = "soft", patch = "hard", pcfiles = "hard" }
 
 function I.method(platform, site_game)
 	return (site_game and site_game.method) or I.BY_PLATFORM[platform]
@@ -622,6 +627,105 @@ function I.install_textures(ctx, name)
 	for i, t in ipairs(tex) do
 		ctx.copy(ctx.files .. "/" .. t.from, ctx.mod_dir .. "/textures/" .. t.to)
 		if i % 50 == 0 then ctx.step() end
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- pcfiles (PC games)
+--
+-- A PC mod is copied into the game's own folder. Where it goes is found by matching: the folder of the
+-- download (any depth, the top included) whose entries share the most names with the game folder's top
+-- ("Data", "bin", "Engine", the .exe...) is laid over the game folder. A download that matches nothing
+-- (loose .pak / .dll files, a mod for a mod manager) is only copied in when the player says so.
+
+local PC_DOCS = { txt = true, md = true, pdf = true, url = true, html = true, htm = true, rtf = true, nfo = true }
+local PC_INSTALLERS = { exe = true, msi = true }
+
+local function lower_set(list, t)
+	t = t or {}
+	for _, n in ipairs(list or {}) do t[n:lower()] = true end
+	return t
+end
+
+-- The download folder that mirrors the game folder: { dir = "A/B" ("" = the top), score }.
+local function pc_root(paths, game_top)
+	local kids = {} -- dir -> set of child names
+	for _, p in ipairs(paths) do
+		local segs = split(p)
+		for n = 0, #segs - 1 do
+			local dir = table.concat(segs, "/", 1, n)
+			kids[dir] = kids[dir] or {}
+			kids[dir][segs[n + 1]:lower()] = true
+		end
+	end
+	local best = nil
+	for dir, set in pairs(kids) do
+		local first = dir:match("^([^/]+)")
+		if not (first and SKIP[first:lower()]) then
+			local score = 0
+			for name in pairs(set) do
+				-- a readme in both proves nothing
+				if game_top[name] and not PC_DOCS[(name:match("%.([%w]+)$") or "")] then score = score + 1 end
+			end
+			local depth = select(2, dir:gsub("/", "")) + (dir == "" and 0 or 1)
+			if score > 0 and (not best or score > best.score or (score == best.score and depth < best.depth)) then
+				best = { dir = dir, score = score, depth = depth }
+			end
+		end
+	end
+	return best
+end
+
+-- Installs a PC mod into ctx.game.root (the game's folder; a library game).
+function I.install_pcfiles(ctx, name)
+	local game = ctx.game
+	local root = game and game.root
+	if not root or root == "" or not ctx.is_dir(root) then
+		error(name .. " goes into a PC game's folder, and " .. tostring(game and game.title or "this game") .. " has none.")
+	end
+	local paths = ctx.walk(ctx.files)
+	if #paths == 0 then error("the download is empty") end
+	local top = lower_set(List_Dir(root))
+	lower_set(List_Dirs(root), top)
+	top["_saber"] = nil -- Saber's own folder in the game is no landmark
+	local r = pc_root(paths, top)
+	local base = r and r.dir or ""
+	if not r then
+		local installers, docs = {}, 0
+		for _, p in ipairs(paths) do
+			local ext = (p:match("%.([%w]+)$") or ""):lower()
+			if PC_INSTALLERS[ext] then installers[#installers + 1] = p end
+			if PC_DOCS[ext] then docs = docs + 1 end
+		end
+		local list = {}
+		for i = 1, math.min(4, #paths) do list[#list + 1] = paths[i] end
+		local what = #installers > 0 and #installers + docs == #paths
+			and (name .. " comes as an installer (" .. installers[1] .. "). Copy it into " .. game.title ..
+				"'s folder anyway, to run it from there yourself?")
+			or (name .. "'s files don't match anything in " .. game.title .. "'s folder (" .. table.concat(list, ", ") ..
+				(#paths > 4 and ", ..." or "") .. "), so ModHack can't tell where they go. Its page may say. " ..
+				"Copy them into the top of the game's folder anyway?")
+		if ctx.ask(what, { "Copy into the game folder", "Cancel" }) ~= 1 then error("cancelled") end
+	end
+	local prefix = base == "" and "" or (base .. "/")
+	local files = {}
+	for _, p in ipairs(paths) do
+		local rel = p:gsub("\\", "/")
+		if rel:sub(1, #prefix) == prefix then
+			rel = rel:sub(#prefix + 1)
+			local ext = (rel:match("%.([%w]+)$") or ""):lower()
+			-- the mod's readme / licence next to the game files stays out of the game folder
+			local loose_doc = not rel:find("/") and PC_DOCS[ext] and not top[rel:lower()]
+			local first = rel:match("^([^/]+)/")
+			if not loose_doc and not (first and SKIP[first:lower()]) then files[#files + 1] = { from = p, to = rel } end
+		end
+	end
+	if #files == 0 then error("nothing to copy from the download") end
+	for i, f in ipairs(files) do
+		local dest = root .. "/" .. f.to
+		if ctx.exists(dest) then ctx.backup(dest) else ctx.track_new(dest) end
+		ctx.copy(ctx.files .. "/" .. f.from, dest)
+		ctx.progress(i / #files, "Copying into " .. game.title .. "...")
 	end
 end
 
