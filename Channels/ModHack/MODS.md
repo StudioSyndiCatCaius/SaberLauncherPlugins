@@ -349,6 +349,12 @@ lists both and can unhide them. They are kept in `SAVE_DIR/hidden.txt` (a game a
 
 ### The game grid
 
+- **My games** lists the catalog games you have: the GAMES tab's games (`Library_Games`) and the games
+  on Home right now (`Drive_Games`: inserted discs, ROMs and `_Saber` games on USB / SD drives). It
+  follows a disc or drive coming or going while ModHack is open (checked every 2 s). Soft mods work
+  for all of them. A hard mod can go into a drive game's files (in place or as a clone on the same
+  drive; the picker says "On F:"), but not into an inserted disc: ModHack asks you to Install to
+  Library first.
 - **Sort** (next to the search box): A to Z, Most mods (the count bubble: catalog mods plus what the
   sites report, as filtered by NSFW), Z to A; kept in `settings.ini` (`sort =`).
 - **Favorite** (a star button on a game's page or site list) lists the game first in every order and

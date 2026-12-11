@@ -72,7 +72,7 @@ local HIDDEN_FILES = { ["install.lua"] = true } -- repo files that don't get cop
 local games = {}     -- catalog games, sorted by name
 local mods_by = {}   -- mod key -> mod
 local registry = {}  -- mod key -> record (installed.txt)
-local library = {}   -- Library_Games()
+local library = {}   -- Library_Games() + Drive_Games() (e.drive = true: on Home, a drive or an inserted disc)
 local state = "idle" -- idle | loading | ready
 local message = nil
 local pending = 0
@@ -453,9 +453,26 @@ end
 -- ---------------------------------------------------------------------------
 -- library
 
+-- "My games" = the GAMES tab's games and the games on Home right now (inserted discs, ROMs and
+-- _Saber games on USB / SD drives: Drive_Games, newer Sabers).
 local function refresh_library()
 	library = has_library and (Library_Games() or {}) or {}
+	if Drive_Games then
+		for _, e in ipairs(Drive_Games() or {}) do
+			e.drive = true
+			library[#library + 1] = e
+		end
+	end
 	art_cache = {}
+end
+
+-- What the drives hold, to notice a disc / drive coming or going while the channel is open.
+function P.drives_sig()
+	if not Drive_Games then return "" end
+	local roots = {}
+	for _, e in ipairs(Drive_Games() or {}) do roots[#roots + 1] = tostring(e.root) .. "|" .. tostring(e.serial) end
+	table.sort(roots)
+	return table.concat(roots, "\n")
 end
 
 local function matches(g, e)
@@ -1706,10 +1723,17 @@ local function install_to_library(m)
 		Dialog_Info("Hard mods need a newer Saber (Library_Games). Update Saber and try again.", { "OK" })
 		return
 	end
-	local targets = owned(m.game)
-	if #targets == 0 then
+	-- an inserted disc can't be changed or cloned: only the library / drive games with files
+	local targets, discs = {}, 0
+	for _, e in ipairs(owned(m.game)) do
+		if e.kind == "disc" then discs = discs + 1 else targets[#targets + 1] = e end
+	end
+	if #targets == 0 and discs > 0 then
+		Dialog_Info(m.name .. " is a hard mod: it changes the game's files, and a disc can't be changed. Install " ..
+			m.game.name .. " to your library first (its card on Home > Install to Library), then come back.", { "OK" })
+	elseif #targets == 0 then
 		Dialog_Info(m.name .. " is a hard mod: it changes the game itself, so " .. m.game.name ..
-			" has to be in your library (GAMES tab) first. Install it from its disc or drive, then come back.", { "OK" })
+			" has to be in your library (GAMES tab) or on a drive first. Install it from its disc or drive, then come back.", { "OK" })
 	else
 		open_picker(m, targets)
 	end
@@ -2093,6 +2117,7 @@ local function lib_art(e)
 	local key = e.root or e.rom or ""
 	if art_cache[key] == nil then
 		local exts, cands = { "png", "jpg", "jpeg", "webp" }, {}
+		if e.box and e.box ~= "" then cands[1] = e.box end -- the picture Saber shows (a disc's plugin art too)
 		if e.saber and e.saber ~= "" then for _, x in ipairs(exts) do cands[#cands + 1] = e.saber .. "/box." .. x end end
 		if e.rom and e.rom ~= "" then
 			local base = e.rom:gsub("%.[%w]+$", "")
@@ -2623,7 +2648,7 @@ local function list_page(body)
 	elseif not has_library then
 		Draw_Text_Fit("This Saber can't list your library: hard mods need a newer Saber.", line.x, line.y, line.w, 16, "warn")
 	else
-		Draw_Text_Fit(#list .. (#list == 1 and " game" or " games") .. (tab == 1 and " in your library with mods or mod sites" or " in the catalog"),
+		Draw_Text_Fit(#list .. (#list == 1 and " game" or " games") .. (tab == 1 and " in your library or drives with mods or mod sites" or " in the catalog"),
 			line.x, line.y, line.w, 16, "muted")
 	end
 
@@ -2631,7 +2656,7 @@ local function list_page(body)
 		if state == "loading" then
 			Gui_Progress(Gui_Center(rest, 420, 40), -1, "Loading the catalog...")
 		elseif tab == 1 and #games > 0 and query == "" and not platform then
-			if empty_card(rest, "No mods for your games yet", "None of the games in your library have mods in the catalog. Have a look through all of them.", "Browse all games") then
+			if empty_card(rest, "No mods for your games yet", "None of the games in your library or on your drives have mods in the catalog. Have a look through all of them.", "Browse all games") then
 				tab, want_focus = 2, "games"
 			end
 		else
@@ -3121,7 +3146,8 @@ local function draw_picker(w, h)
 		local rr = registry[m.key]
 		local picked = Gui_Grid("pick_games", c, #pick.targets, { cols = cols, cell_h = tile_h(c.w, cols, 18), gap = 18 }, function(i)
 			local e = pick.targets[i]
-			return { title = e.title, sub = K.base_of(e.rom or e.root or ""), image = lib_art(e) or m.game.art,
+			return { title = e.title, image = lib_art(e) or m.game.art,
+				sub = (e.drive and ("On " .. (e.letter ~= "" and (e.letter .. ":") or "a drive") .. "  ·  ") or "") .. K.base_of(e.rom or e.root or ""),
 				badge = (rr and rr.target == e.root) and "Has this mod" or nil }
 		end)
 		if picked then picker_how(pick.targets[picked]) end
@@ -3227,6 +3253,19 @@ return {
 		end
 		pump_job()
 		pump_tasks()
+		-- a disc / drive inserted or removed: My games follows (checked every 2 s)
+		if not job and Time() >= (P.drives_at or 0) then
+			P.drives_at = Time() + 2
+			local sig = P.drives_sig()
+			if P.drives_seen and sig ~= P.drives_seen then
+				refresh_library()
+				if state == "ready" then
+					attach_library_sites()
+					table.sort(games, function(a, b) return a.name:lower() < b.name:lower() end)
+				end
+			end
+			P.drives_seen = sig
+		end
 		Draw_Wallpaper()
 		local bg = game_page and game_page.art
 		if browse then bg = browse.g.art end
