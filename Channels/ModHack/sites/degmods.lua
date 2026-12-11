@@ -240,6 +240,25 @@ local function adult_words(text)
 end
 
 -- A download link: the file itself (url), or a page to open in the browser (nil, link).
+-- Picture hosts. degmods.com's own Blossom server (bs.degmods.com) often doesn't answer at all, and
+-- each try holds one of Saber's few picture downloads for its whole timeout; Blossom files are named
+-- by their hash, and the ones it holds are mirrored on blossom.primal.net. DEAD_PICS no longer serve.
+local PIC_MIRRORS = { ["bs.degmods.com"] = "blossom.primal.net" }
+local DEAD_PICS = { ["files.sovbit.host"] = true }
+
+-- A mod picture's URL as Saber should load it, nil = none / a host that's gone.
+local function picture(u)
+	u = trim(u or "")
+	local host, path = u:match("^https?://([^/]+)(/.*)$")
+	if not host then return nil end
+	host = host:lower()
+	if DEAD_PICS[host] then return nil end
+	if PIC_MIRRORS[host] and path:match("^/%x+") and #path:match("^/(%x+)") == 64 then
+		return "https://" .. PIC_MIRRORS[host] .. path
+	end
+	return u
+end
+
 local function direct_url(u)
 	if type(u) ~= "string" then return nil end
 	local host, path = u:match("^https?://([^/:?#]+)[^/?#]*([^?#]*)")
@@ -340,6 +359,11 @@ local function read_mod(e, legacy)
 			end
 		end
 	end
+	m.image = picture(m.image)
+	local shots = {}
+	for _, u in ipairs(m.screenshots or {}) do shots[#shots + 1] = picture(u) end
+	m.screenshots = shots
+	if not m.image then m.image = shots[1] end
 	if m.game == "" or m.game:lower() == "(unlisted game)" then return nil end
 	if not m.platform then m.platform, m.guess = "pc", true end -- no emulation tag: most likely PC
 	if not m.nsfw then m.nsfw = adult_words(m.title .. " " .. m.summary .. " " .. table.concat(m.tags, " ")) end
@@ -359,6 +383,11 @@ local building = false
 local profiles = {} -- pubkey -> display name (false = none)
 
 local function slug(s) return (s:lower():gsub("[^%w]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")) end
+
+-- A game name as one key: posts spell the same game differently ("Assassin's" / "Assassin’s", "Fallout: 4").
+local function game_key(platform, name)
+	return tostring(platform or "pc") .. "\0" .. (tostring(name or ""):lower():gsub("[^%w]", ""))
+end
 
 local function build_index(s, events, legacy_events, moderation)
 	local blocked_mods, blocked_users, excluded = {}, {}, {}
@@ -400,7 +429,7 @@ local function build_index(s, events, legacy_events, moderation)
 		end
 		if keep then
 			idx.by_id[m.id] = m
-			local gk = m.platform .. "\0" .. m.game:lower()
+			local gk = game_key(m.platform, m.game)
 			local list = idx.by_game[gk]
 			if not list then
 				list = {}
@@ -512,7 +541,7 @@ end
 
 local function mods_of(s, game)
 	local idx = ensure(s)
-	return idx.by_game[tostring(game.platform or "pc") .. "\0" .. tostring(game.site_id or game.name):lower()] or {}
+	return idx.by_game[game_key(game.platform, game.site_id or game.name)] or {}
 end
 
 -- The author's display name (kind 0 profile), looked up once.

@@ -304,8 +304,20 @@ discovered games. GameBanana does it from the mod's content rating (`_sInitialVi
 Mods also applies degmods.com's own moderation: its blocked-mods list, its excluded tags, its admin's
 mute list, and a few tags that are never shown at all, NSFW or not.
 
-**Hide mod** on a mod's page takes it out of every list (a game page shows "N HIDDEN"); the **HIDDEN**
-tab lists hidden mods and can unhide them. Hidden mods are kept in `SAVE_DIR/hidden.txt`.
+**Hide mod** on a mod's page takes it out of every list (a game page shows "N HIDDEN"); **Hide game**
+(on a game's page, or the head of its site list) does the same for a whole game. The **HIDDEN** tab
+lists both and can unhide them. They are kept in `SAVE_DIR/hidden.txt` (a game as `game:<key>`).
+
+### The game grid
+
+- **Sort** (next to the search box): A to Z, Most mods (the count bubble: catalog mods plus what the
+  sites report, as filtered by NSFW), Z to A; kept in `settings.ini` (`sort =`).
+- **Favorite** (a star button on a game's page or site list) lists the game first in every order and
+  adds a **Favorites** row to the platform column. Kept in `SAVE_DIR/favorites.txt`.
+- Opening a game puts the cursor on its top mod, or, when all its mods are on sites, on the first
+  site's Browse button. A site's list has buttons for the game's other sites in its head.
+- A mod page shows the site's screenshots in a strip under the main picture; focusing or clicking one
+  shows it big.
 
 ### DEG Mods (`sites/degmods.lua`)
 
@@ -314,4 +326,7 @@ degmods.com keeps its mods as Nostr events (kind 31142, and the older kind 30402
 `relay.primal.net`), paging past the relays' 500-event cap, and caches them for 3 hours. Direct file
 links (Blossom, GitHub, Dropbox, pixeldrain, archive.org...) are offered as files to install; links to
 pages (Mega, Google Drive, Nexus...) are listed as links to open. A mod's page links to
-`degmods.com/mod/<naddr>`.
+`degmods.com/mod/<naddr>`. Pictures on degmods.com's own Blossom server (`bs.degmods.com`, which often
+doesn't answer) load from its mirror on `blossom.primal.net` (same hash), and hosts that are gone
+(`PIC_MIRRORS` / `DEAD_PICS`) are skipped. Posts that spell a game differently ("Assassin's" /
+"Assassin’s") are one game.

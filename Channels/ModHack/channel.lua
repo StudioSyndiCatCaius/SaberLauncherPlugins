@@ -88,14 +88,18 @@ local sites = {}      -- sites/*.lua: { id, name, def }
 local site_mods = {}  -- mod key -> a site mod opened this session
 local browse = nil    -- the site browser page: { src, g, items, page, more, loading, gen, search, typed, sort, cat, cats, subs, open }
 local tasks = {}      -- background coroutines (site calls): { co, done }
-local counts = nil    -- site mod counts for the tiles: "<site>/<site game id>" -> { n, t } (cache/counts.txt, a day)
-local counting, count_failed = false, {}
+-- site mod counts for the tiles: map = "<site>/<site game id>" -> { n, t } (cache/counts.txt, a day);
+-- busy = a count being asked; failed = keys a site couldn't count this session
+local cnt = { map = nil, busy = false, failed = {}, file = CACHE .. "/counts.txt", ttl = 24 * 3600 }
 local file_pick = nil -- site mod whose "Which file?" menu is open
 local nsfw_mode = "hide" -- adult-only mods: "hide" (default) | "all" | "only" (settings.ini nsfw=)
 local drop = nil         -- the open dropdown: { id, r (its button), items, cur, pick }
-local hidden = {}       -- mod key -> { name, game (catalog key), art }: mods the player hid (hidden.txt)
-local SETTINGS = SAVE_DIR .. "/settings.ini"
-local HIDDEN = SAVE_DIR .. "/hidden.txt"
+local hidden = {}       -- mod key (or "game:" .. game key) -> { name, game (catalog key), art }: hidden.txt
+local favorites = {}    -- game key -> true: the player's favorite games (favorites.txt), listed first
+local game_sort = 1     -- the game grid's order: GAME_SORTS index (settings.ini sort=)
+-- the player's choices (prefs section): its files and functions, one table (Lua allows 200 locals here)
+local P = { SETTINGS = SAVE_DIR .. "/settings.ini", HIDDEN = SAVE_DIR .. "/hidden.txt", FAVORITES = SAVE_DIR .. "/favorites.txt" }
+local GAME_SORTS = { { id = "az", name = "A to Z" }, { id = "mods", name = "Most mods" }, { id = "za", name = "Z to A" } }
 
 local has_library = Library_Games ~= nil
 
@@ -298,19 +302,24 @@ local function save_registry()
 end
 
 -- ---------------------------------------------------------------------------
--- the player's choices: the NSFW filter (settings.ini) and hidden mods (hidden.txt: key \t name \t game \t art)
+-- the player's choices: the NSFW filter and game order (settings.ini), hidden mods / games (hidden.txt:
+-- key \t name \t game \t art; a game's key is "game:<game key>"), favorite games (favorites.txt)
 
-local function load_prefs()
-	local t = K.ini_parse(K.read(SETTINGS) or "")
+function P.load_prefs()
+	local t = K.ini_parse(K.read(P.SETTINGS) or "")
 	nsfw_mode = (t.nsfw == "all" or t.nsfw == "1") and "all" or t.nsfw == "only" and "only" or "hide"
+	game_sort = 1
+	for i, s in ipairs(GAME_SORTS) do if s.id == t.sort then game_sort = i end end
+	favorites = {}
+	for line in (K.read(P.FAVORITES) or ""):gmatch("[^\r\n]+") do favorites[line] = true end
 	hidden = {}
-	for line in (K.read(HIDDEN) or ""):gmatch("[^\r\n]+") do
+	for line in (K.read(P.HIDDEN) or ""):gmatch("[^\r\n]+") do
 		local key, name, game, art = line:match("^([^\t]+)\t([^\t]*)\t?([^\t]*)\t?([^\t]*)")
 		if key then hidden[key] = { name = name, game = game, art = art ~= "" and art or nil } end
 	end
 end
 
-local function save_hidden()
+function P.save_hidden()
 	local keys = {}
 	for k in pairs(hidden) do keys[#keys + 1] = k end
 	table.sort(keys)
@@ -319,12 +328,33 @@ local function save_hidden()
 		local h = hidden[k]
 		out[#out + 1] = table.concat({ k, h.name or "", h.game or "", h.art or "" }, "\t"):gsub("[\r\n]", " ")
 	end
-	K.write(HIDDEN, table.concat(out, "\n") .. "\n")
+	K.write(P.HIDDEN, table.concat(out, "\n") .. "\n")
 end
 
-local function set_nsfw(mode)
+function P.save_settings()
+	K.write(P.SETTINGS, "; ModHack's settings\r\n; nsfw = hide | all | only\r\nnsfw=" .. nsfw_mode ..
+		"\r\n; sort = az | mods | za (the game grid)\r\nsort=" .. GAME_SORTS[game_sort].id .. "\r\n")
+end
+
+function P.set_nsfw(mode)
 	nsfw_mode = mode
-	K.write(SETTINGS, "; ModHack's settings\r\n; nsfw = hide | all | only\r\nnsfw=" .. mode .. "\r\n")
+	P.save_settings()
+end
+
+function P.set_game_sort(i)
+	game_sort = i
+	P.save_settings()
+end
+
+local function is_favorite(g) return favorites[g.key] == true end
+
+function P.toggle_favorite(g)
+	favorites[g.key] = not favorites[g.key] or nil
+	local keys = {}
+	for k in pairs(favorites) do keys[#keys + 1] = k end
+	table.sort(keys)
+	K.write(P.FAVORITES, table.concat(keys, "\n") .. "\n")
+	return favorites[g.key] == true
 end
 
 -- Something marked adult only (or not) passes the NSFW filter.
@@ -338,12 +368,19 @@ local function is_hidden(key) return hidden[key] ~= nil end
 
 local function hide_mod(m)
 	hidden[m.key] = { name = m.name, game = m.game and m.game.key or "", art = type(m.art) == "string" and m.art or nil }
-	save_hidden()
+	P.save_hidden()
 end
 
 local function unhide_mod(key)
 	hidden[key] = nil
-	save_hidden()
+	P.save_hidden()
+end
+
+local function game_hidden(g) return hidden["game:" .. g.key] ~= nil end
+
+function P.hide_game(g)
+	hidden["game:" .. g.key] = { name = g.name, game = g.key, art = type(g.art) == "string" and g.art or nil }
+	P.save_hidden()
 end
 
 -- A site list item is shown: not hidden, and passes the NSFW filter.
@@ -442,35 +479,33 @@ end
 -- ---------------------------------------------------------------------------
 -- mod counts for the game tiles' bubbles
 
-local COUNTS = CACHE .. "/counts.txt"
-local COUNT_TTL = 24 * 3600
 
-local function load_counts()
-	counts = {}
+function cnt.load()
+	cnt.map = {}
 	local now = os.time()
-	for line in (K.read(COUNTS) or ""):gmatch("[^\r\n]+") do
+	for line in (K.read(cnt.file) or ""):gmatch("[^\r\n]+") do
 		local key, n, t = line:match("^([^\t]+)\t(%d+)\t(%d+)$")
-		if key and now - tonumber(t) < COUNT_TTL then counts[key] = { n = tonumber(n), t = tonumber(t) } end
+		if key and now - tonumber(t) < cnt.ttl then cnt.map[key] = { n = tonumber(n), t = tonumber(t) } end
 	end
 end
 
-local function save_counts()
+function cnt.save()
 	local out = {}
-	for key, c in pairs(counts) do out[#out + 1] = key .. "\t" .. c.n .. "\t" .. c.t end
+	for key, c in pairs(cnt.map) do out[#out + 1] = key .. "\t" .. c.n .. "\t" .. c.t end
 	table.sort(out)
-	K.write(COUNTS, table.concat(out, "\n") .. "\n")
+	K.write(cnt.file, table.concat(out, "\n") .. "\n")
 end
 
 -- Asks the site (its optional count(s, game)) for the game's number of mods, one game at a time.
-local function want_count(src, key)
-	if counting or count_failed[key] then return end
-	counting = true
+function cnt.want(src, key)
+	if cnt.busy or cnt.failed[key] then return end
+	cnt.busy = true
 	spawn(function() return src.site.def.count(site_ctx(src.site), src.game) end, function(ok, n)
-		counting = false
+		cnt.busy = false
 		n = ok and tonumber(n) or nil
-		if not n then count_failed[key] = true return end
-		counts[key] = { n = math.floor(n), t = os.time() }
-		save_counts()
+		if not n then cnt.failed[key] = true return end
+		cnt.map[key] = { n = math.floor(n), t = os.time() }
+		cnt.save()
 	end)
 end
 
@@ -478,7 +513,7 @@ end
 -- a site's count given with its game (DEG Mods: count + adult), else the site's count() (GameBanana:
 -- one small request per game drawn, cached a day; it can't tell adult ones, so "only" skips it).
 local function mod_count(g)
-	if not counts then load_counts() end
+	if not cnt.map then cnt.load() end
 	local n = nsfw_mode == "only" and 0 or #g.mods
 	for _, x in ipairs(g.sites or {}) do
 		local sg = x.game
@@ -487,8 +522,8 @@ local function mod_count(g)
 			n = n + (nsfw_mode == "all" and all or nsfw_mode == "only" and adult or all - adult)
 		elseif nsfw_mode ~= "only" and type(x.site.def.count) == "function" then
 			local key = x.site.id .. "/" .. tostring(sg.site_id or sg.name)
-			local c = counts[key]
-			if c then n = n + c.n else want_count(x, key) end
+			local c = cnt.map[key]
+			if c then n = n + c.n else cnt.want(x, key) end
 		end
 	end
 	return n
@@ -1804,9 +1839,14 @@ local function open_browse(g, i)
 	browse_cats(nil)
 end
 
+-- Opens a game's page with the cursor on its top mod, or, when all its mods are on sites, on the
+-- first site's Browse button.
 local function open_game(g)
 	game_page, mod_page, browse = g, nil, nil
-	want_focus = (#g.mods == 0 and g.sites) and "site_1" or ("mods_" .. g.key)
+	local shown = 0
+	for _, m in ipairs(g.mods) do if not is_hidden(m.key) and nsfw_ok(m.nsfw) then shown = shown + 1 end end
+	Gui_Select("mods_" .. g.key, 1)
+	want_focus = shown == 0 and g.sites and "site_1" or ("mods_" .. g.key)
 end
 
 local function open_mod(m)
@@ -1826,7 +1866,7 @@ local function go_back()
 		browse = nil
 	elseif game_page then
 		game_page = nil
-		want_focus = "games"
+		want_focus = ({ "games", "games", "installed", "hidden" })[tab]
 	else
 		Channel_Close()
 	end
@@ -2028,6 +2068,22 @@ local function tile_h(w, cols, gap) return ((w - gap * (cols - 1)) / cols - 14) 
 -- ---------------------------------------------------------------------------
 -- pages
 
+-- A five-pointed star (outline, or filled with lines when `fill`), centred in an s x s box at x, y.
+local function star(x, y, s, color, fill)
+	local cx, cy, ro, ri = x + s / 2, y + s / 2 + s * 0.04, s * 0.5, s * 0.21
+	local pts = {}
+	for k = 0, 9 do
+		local a = -math.pi / 2 + k * math.pi / 5
+		local r = k % 2 == 0 and ro or ri
+		pts[#pts + 1] = { cx + math.cos(a) * r, cy + math.sin(a) * r }
+	end
+	for k = 1, 10 do
+		local p, q = pts[k], pts[k % 10 + 1]
+		if fill then Draw_Line(cx, cy, p[1], p[2], color, ri * 1.1) end
+		Draw_Line(p[1], p[2], q[1], q[2], color, 2)
+	end
+end
+
 -- The "every platform" tile beside the console icons: four squares, like Saber's GAMES rail.
 local function all_tile(x, y, s)
 	Draw_Rect(x, y, s, s, Gui_Alpha("accent", 46), math.floor(s * 0.3))
@@ -2041,7 +2097,7 @@ local function all_tile(x, y, s)
 end
 
 -- A row of a left filter column (platforms, a site's categories); depth > 0 = a subcategory.
--- icon = a platform ("wii", "pc"...: Saber's console icon) or "all".
+-- icon = a platform ("wii", "pc"...: Saber's console icon), "all" or "fav" (a star).
 local function side_row(rr, st, text, count, on, depth, icon)
 	depth = depth or 0
 	local active = st.selected and st.focused
@@ -2053,7 +2109,9 @@ local function side_row(rr, st, text, count, on, depth, icon)
 	if icon and Draw_Platform_Icon then -- older Saber: names only
 		local s = math.floor(rr.h * 0.62)
 		local iy = rr.y + math.floor((rr.h - s) / 2)
-		if icon == "all" then all_tile(x, iy, s) else Draw_Platform_Icon(icon, x, iy, s) end
+		if icon == "all" then all_tile(x, iy, s)
+		elseif icon == "fav" then star(x + s * 0.3, iy, s, "accent", true)
+		else Draw_Platform_Icon(icon, x, iy, s) end
 		x = x + math.floor(s * 1.6) + 10 -- the widest icon, so the names line up
 	end
 	Draw_Text_Fit(text, x, rr.y + (rr.h - size) / 2, rr.x + rr.w - x - 56, size, on and "text" or "muted")
@@ -2095,17 +2153,58 @@ local function game_listed(g)
 	return false
 end
 
+-- The games a tab lists before the platform / search filters: not hidden, through the NSFW filter.
+local function tab_games()
+	local out = {}
+	for _, g in ipairs(games) do
+		if (tab ~= 1 or #owned(g) > 0) and game_listed(g) and not game_hidden(g) then out[#out + 1] = g end
+	end
+	return out
+end
+
+-- The grid's games: the platform row ("fav" = favorites) and search, favorites first, then the
+-- player's order (A to Z, most mods: mod_count, which also asks the sites for counts it lacks).
 local function shown_games()
 	local out = {}
 	local q = query:lower()
-	for _, g in ipairs(games) do
-		if (not platform or g.platform == platform)
-			and (q == "" or g.name:lower():find(q, 1, true))
-			and (tab ~= 1 or #owned(g) > 0) and game_listed(g) then
+	for _, g in ipairs(tab_games()) do
+		if (not platform or g.platform == platform or (platform == "fav" and is_favorite(g)))
+			and (q == "" or g.name:lower():find(q, 1, true)) then
 			out[#out + 1] = g
 		end
 	end
+	local by = GAME_SORTS[game_sort].id
+	local n = {}
+	if by == "mods" then for _, g in ipairs(out) do n[g] = mod_count(g) end end
+	table.sort(out, function(a, b)
+		local fa, fb = is_favorite(a), is_favorite(b)
+		if fa ~= fb then return fa end
+		if by == "mods" and n[a] ~= n[b] then return n[a] > n[b] end
+		if by == "za" then return a.name:lower() > b.name:lower() end
+		return a.name:lower() < b.name:lower()
+	end)
 	return out
+end
+
+-- Favorite / Hide game buttons for game g in r (game page and a site list's head).
+local function game_actions(id, r, g)
+	local cells = Gui_Split(r, "h", { 1, 1 }, 10)
+	local fav = is_favorite(g)
+	-- the star sits left of the label (spaces make room for it)
+	local _, st = Gui_Button(id .. "_fav", cells[1], "         Favorite", { size = 16, align = "left" })
+	star(cells[1].x + 16, cells[1].y + (cells[1].h - 20) / 2, 20, fav and "accent" or "muted", fav)
+	if st.pressed then say(P.toggle_favorite(g) and (g.name .. " is a favorite: it's listed first.") or (g.name .. " isn't a favorite anymore.")) end
+	if Gui_Button(id .. "_hide", cells[2], game_hidden(g) and "Unhide game" or "Hide game", { size = 16 }) then
+		if game_hidden(g) then
+			unhide_mod("game:" .. g.key)
+			say(g.name .. " shows in the lists again.")
+		else
+			P.hide_game(g)
+			say(g.name .. " is hidden. The HIDDEN tab brings it back.")
+			browse, mod_page, game_page = nil, nil, nil
+			want_focus = "games"
+		end
+	end
 end
 
 -- A dropdown: a button showing the current choice (items[cur]); pressing it lists the choices under it
@@ -2145,17 +2244,17 @@ local function draw_dropdown(w, h)
 	end
 end
 
-local NSFW_MODES = { "hide", "all", "only" }
-local NSFW_ITEMS = { "Hide NSFW", "Show All", "Show Only NSFW" }
+P.NSFW_MODES = { "hide", "all", "only" }
+P.NSFW_ITEMS = { "Hide NSFW", "Show All", "Show Only NSFW" }
 
 -- The NSFW filter's dropdown. Leaving "Hide NSFW" asks first (18+); a change refreshes an open site list.
 local function nsfw_button(id, r)
 	local cur = 1
-	for i, m in ipairs(NSFW_MODES) do if m == nsfw_mode then cur = i end end
-	dropdown(id, r, NSFW_ITEMS, cur, function(i)
-		local mode = NSFW_MODES[i]
+	for i, m in ipairs(P.NSFW_MODES) do if m == nsfw_mode then cur = i end end
+	dropdown(id, r, P.NSFW_ITEMS, cur, function(i)
+		local mode = P.NSFW_MODES[i]
 		local function apply()
-			set_nsfw(mode)
+			P.set_nsfw(mode)
 			say(mode == "hide" and "Adult-only mods are hidden." or mode == "all" and "Adult-only mods are shown with the rest."
 				or "Only adult-only mods are shown.")
 			if browse then browse_fetch(true) end
@@ -2163,7 +2262,7 @@ local function nsfw_button(id, r)
 		if mode == "hide" or nsfw_mode ~= "hide" then return apply() end
 		Dialog_Info("Show adult-only (NSFW) mods?\n\nModHack hides every mod its site marks as adult only " ..
 			"(and DEG Mods mods whose title or tags say so) unless you choose otherwise. Only continue if you are 18 or older.",
-			{ "I'm 18+: " .. NSFW_ITEMS[i], "Keep them hidden" }, function(k)
+			{ "I'm 18+: " .. P.NSFW_ITEMS[i], "Keep them hidden" }, function(k)
 			if k == 1 then apply() end
 		end)
 	end)
@@ -2177,6 +2276,9 @@ local function platform_rows(list_for)
 	end
 	table.sort(order, function(a, b) return platform_name(a) < platform_name(b) end)
 	local rows = { { text = "All platforms", on = platform == nil, count = #list_for } }
+	local favs = 0
+	for _, g in ipairs(list_for) do if is_favorite(g) then favs = favs + 1 end end
+	if favs > 0 then rows[#rows + 1] = { text = "Favorites", on = platform == "fav", count = favs, id = "fav" } end
 	for _, p in ipairs(order) do rows[#rows + 1] = { text = platform_name(p), on = platform == p, count = counts[p], id = p } end
 	return rows
 end
@@ -2233,7 +2335,7 @@ local function hidden_page(body)
 	for key, h in pairs(hidden) do list[#list + 1] = { key = key, h = h } end
 	table.sort(list, function(a, b) return (a.h.name or a.key):lower() < (b.h.name or b.key):lower() end)
 	if #list == 0 then
-		empty_card(body, "No hidden mods", "Hide a mod from its page and it stops showing up in the lists. It comes back from here.")
+		empty_card(body, "Nothing hidden", "Hide a mod or a game from its page and it stops showing up in the lists. It comes back from here.")
 		return
 	end
 	local by_key = {}
@@ -2242,16 +2344,23 @@ local function hidden_page(body)
 	local picked = Gui_Grid("hidden", body, #list, { cols = cols, cell_h = tile_h(body.w, cols, 18), gap = 18 }, function(i)
 		local it = list[i]
 		local g = by_key[it.h.game]
+		local is_game = it.key:sub(1, 5) == "game:"
 		return { title = it.h.name ~= "" and it.h.name or it.key, image = it.h.art or (g and g.art) or nil,
-			sub = g and g.name or "", badge = "Hidden" }
+			sub = is_game and ("Game" .. (g and ("  ·  " .. platform_name(g.platform)) or "")) or (g and g.name or ""),
+			badge = is_game and "Hidden game" or "Hidden" }
 	end)
 	if picked then
 		local it = list[picked]
-		local m = mods_by[it.key] or site_mods[it.key] or installed_mod(it.key, { name = it.h.name })
-		if m then
+		local g = by_key[it.h.game]
+		local is_game = it.key:sub(1, 5) == "game:"
+		local m = nil
+		if not is_game then m = mods_by[it.key] or site_mods[it.key] or installed_mod(it.key, { name = it.h.name }) end
+		if is_game and g then
+			open_game(g) -- its page, with Unhide game
+		elseif m then
 			open_mod(m)
 		else
-			Dialog_Info((it.h.name ~= "" and it.h.name or "This mod") .. " isn't in the catalog right now" ..
+			Dialog_Info((it.h.name ~= "" and it.h.name or "This") .. " isn't in the catalog right now" ..
 				(state == "loading" and " (still loading)" or "") .. ". Unhide it anyway?", { "Unhide", "Cancel" }, function(i)
 				if i == 1 then unhide_mod(it.key) end
 			end)
@@ -2262,9 +2371,10 @@ end
 local function list_page(body)
 	if tab == 3 then return installed_page(body) end
 	if tab == 4 then return hidden_page(body) end
-	local base = {}
-	for _, g in ipairs(games) do if (tab ~= 1 or #owned(g) > 0) and game_listed(g) then base[#base + 1] = g end end
-	local rows = platform_rows(base)
+	local rows = platform_rows(tab_games())
+	local still = platform == nil
+	for _, row in ipairs(rows) do if row.id == platform then still = true end end
+	if not still then platform = nil end -- its last game went (unfavorited, hidden...)
 	local side, main = Gui_Cut(body, "left", 320, 24)
 	Gui_Panel(side, { color = Gui_Alpha("panel", 190) })
 	Gui_Group("platforms", { trap = "y" })
@@ -2277,9 +2387,13 @@ local function list_page(body)
 
 	local bar, rest = Gui_Cut(main, "top", 54, 14)
 	local ref_r, search_r = Gui_Cut(bar, "right", 220, 12)
-	local nsfw_r
+	local nsfw_r, sort_r
 	nsfw_r, search_r = Gui_Cut(search_r, "right", 215, 12)
+	sort_r, search_r = Gui_Cut(search_r, "right", 230, 12)
 	query = Gui_TextInput("search", search_r, query, "Search games")
+	local names = {}
+	for i, s in ipairs(GAME_SORTS) do names[i] = "Sort: " .. s.name end
+	dropdown("sort", sort_r, names, game_sort, function(i) P.set_game_sort(i) end)
 	nsfw_button("nsfw", nsfw_r)
 	if Gui_Button("refresh", ref_r, state == "loading" and "Refreshing..." or "Refresh catalog", { disabled = state == "loading" }) then
 		refresh_library()
@@ -2316,8 +2430,13 @@ local function list_page(body)
 		local t = { title = g.name, image = g.art }
 		t.sub = platform_name(g.platform)
 		if #g.mods > 0 or not g.sites then t.sub = t.sub .. "  ·  " .. #g.mods .. (#g.mods == 1 and " mod" or " mods") end
-		for _, src in ipairs(g.sites or {}) do t.sub = t.sub .. "  ·  " .. src.site.name end
+		local named = {}
+		for _, src in ipairs(g.sites or {}) do
+			if not named[src.site.name] then t.sub = t.sub .. "  ·  " .. src.site.name end
+			named[src.site.name] = true
+		end
 		if n > 0 then t.badge = n .. " installed" elseif tab ~= 1 and #owned(g) > 0 then t.badge = "In library" end
+		if is_favorite(g) then t.badge = t.badge and ("Favorite  ·  " .. t.badge) or "Favorite" end
 		local c = mod_count(g)
 		if c > 0 then t.count = c end
 		return t
@@ -2352,7 +2471,7 @@ local function game_view(body)
 	for _, e in ipairs(mine) do names[#names + 1] = e.title end
 	facts(rest, fact_rows({
 		{ "Platform", platform_name(g.platform) },
-		{ "Mods", tostring(#g.mods) },
+		{ "Mods", tostring(mod_count(g)) },
 		{ "Installed", n > 0 and tostring(n) or nil },
 		{ "Your copy", #mine > 0 and table.concat(names, ", ") or "Not in your library" },
 	}, 4))
@@ -2360,9 +2479,11 @@ local function game_view(body)
 	-- left: about + mods
 	local col = page_head(main, platform_name(g.platform):upper(), g.name, {
 		#mine > 0 and { "IN YOUR LIBRARY", "accent", true } or { "NOT IN YOUR LIBRARY", "muted" },
-		{ #g.mods .. (#g.mods == 1 and " MOD" or " MODS"), "text" },
+		{ mod_count(g) .. (mod_count(g) == 1 and " MOD" or " MODS"), "text" },
 		n > 0 and { n .. " INSTALLED", "accent" } or nil,
 	})
+	game_actions("game", col:next(44), g)
+	col:skip(6)
 	local about = g.description ~= "" and g.description:gsub("\n", " ") or nil
 	if #mine == 0 then
 		about = (about and (about .. " ") or "") .. "Soft mods can be installed now and load when you play it; hard mods need the game in GAMES first."
@@ -2438,7 +2559,17 @@ local function browse_view(body)
 		browse_fetch(true)
 	end
 
-	local head, rest = Gui_Cut(main, "top", 40, 10)
+	local head, rest = Gui_Cut(main, "top", 44, 10)
+	local acts
+	acts, head = Gui_Cut(head, "right", 400, 12)
+	game_actions("b_game", acts, g)
+	for j = #g.sites, 1, -1 do -- the game's other sites
+		if j ~= b.src_i then
+			local sr
+			sr, head = Gui_Cut(head, "right", math.max(150, Text_Width(g.sites[j].site.name, 16) + 70), 12)
+			if Gui_Button("b_site_" .. j, sr, "On " .. g.sites[j].site.name, { size = 16 }) then open_browse(g, j) end
+		end
+	end
 	Gui_Label(head, g.name, { size = 30, valign = "center" })
 	local bar
 	bar, rest = Gui_Cut(rest, "top", 54, 14)
@@ -2565,11 +2696,40 @@ local function mod_view(body)
 	local r = registry[m.key]
 	local side, main = Gui_Cut(body, "right", math.floor(body.w * 0.40), 36)
 
-	-- right: the mod's picture (whole, letterboxed) + facts
+	-- right: the mod's picture (whole, letterboxed), its screenshots below it, then facts
 	local art_r, rest = Gui_Cut(side, "top", math.floor(side.w * 9 / 16), 16)
 	Draw_Rect(art_r.x, art_r.y, art_r.w, art_r.h, { 0, 0, 0, 150 }, 14)
-	local pic = m.images and m.images[1] or m.art
+	local pics = {}
+	for _, u in ipairs(type(m.images) == "table" and m.images or {}) do pics[#pics + 1] = u end
+	if #pics == 0 and m.art then pics[1] = m.art end
+	m.shot = math.min(m.shot or 1, math.max(1, #pics))
+	local pic = pics[m.shot]
 	if not (pic and Gui_Image(art_r, pic, { fit = "contain", radius = 14 })) then art(art_r, m.game.art, m.name, "cover", 14) end
+	if #pics > 1 then
+		-- a strip of screenshots: focusing / clicking one shows it above; the strip scrolls with the choice
+		local per, gap = 5, 10
+		local tw = (side.w - gap * (per - 1)) / per
+		local strip
+		strip, rest = Gui_Cut(rest, "top", math.floor(tw * 9 / 16), 16)
+		local first = math.max(1, math.min(m.shot - 2, #pics - per + 1))
+		Gui_Group("shots", { trap = "x" })
+		for k = 0, per - 1 do
+			local i = first + k
+			if pics[i] then
+				local tr = { x = strip.x + k * (tw + gap), y = strip.y, w = tw, h = strip.h }
+				local _, bst = Gui_Button("shot_" .. i, tr, "", { draw = function(br, s)
+					Draw_Rect(br.x, br.y, br.w, br.h, { 0, 0, 0, 150 }, 8)
+					Gui_Image(br, pics[i], { fit = "cover", radius = 8 })
+					if i ~= m.shot then Draw_Rect(br.x, br.y, br.w, br.h, { 0, 0, 0, 90 }, 8) end
+					if s.focused or s.hovered then Draw_Outline(br.x, br.y, br.w, br.h, "accent", 3, 8)
+					elseif i == m.shot then Draw_Outline(br.x, br.y, br.w, br.h, "text", 2, 8) end
+				end })
+				if bst.pressed or (bst.focused and m.shot ~= i) then m.shot = i end
+			end
+		end
+		Gui_Group_End()
+		Draw_Text(m.shot .. " / " .. #pics, art_r.x + art_r.w - 14, art_r.y + art_r.h - 28, 15, "text", "right")
+	end
 	local size = m.dl_size or (not m.url and m.size) or nil
 	local from = m.src and m.src.site.name or
 		(m.url and m.url:match("^https?://([^/]+)") or (m.homepage and m.homepage:match("^https?://([^/]+)")))
@@ -2759,7 +2919,7 @@ return {
 		os.remove(COPYING)
 		K.remove(STAGE)
 		load_registry()
-		load_prefs()
+		P.load_prefs()
 		load_sites()
 		refresh_library()
 		refresh()
@@ -2767,6 +2927,12 @@ return {
 	end,
 
 	frame = function(dt, w, h)
+		-- a focus asked for last frame (a page change): set before this frame draws the new page, so the
+		-- Gui finds the widget (set after the old page, it fell back to the widget nearest the old one)
+		if want_focus then
+			Gui_Focus(want_focus)
+			want_focus = nil
+		end
 		pump_job()
 		pump_tasks()
 		Draw_Wallpaper()
@@ -2785,10 +2951,6 @@ return {
 		draw_picker(w, h)
 		draw_file_menu()
 		draw_dropdown(w, h)
-		if want_focus then
-			Gui_Focus(want_focus)
-			want_focus = nil
-		end
 		if Gui_Back() then go_back() end
 		if pick then
 			Gui_Hints({ { "A", "Select" }, { "B", pick.step == "game" and "Cancel" or "Back" } })
