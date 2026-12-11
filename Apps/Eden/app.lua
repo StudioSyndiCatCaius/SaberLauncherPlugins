@@ -177,32 +177,75 @@ local function apply_mods(ctx)
 end
 
 -- ---------------------------------------------------------------------------
--- Updates and DLC: kept as .nsp files beside the game ("<Game> [<title id>].nsp", the usual dump
--- naming), e.g. games_roms\switch\Mario Kart 8 Deluxe\ with the game, its update (title ID ...800)
--- and DLC (...1xxx). Eden's External Content folders (Settings > General) load updates / DLC from a
--- folder without installing them to NAND, so the game's folder is added to that list
--- ([UI] Paths\external_content_dirs\<n>\path) when it holds any. Only ever adds; Eden skips folders
--- that are gone. A game at the root of a drive is reached through a folder link instead
--- (<eden data>\saber_drives\G, see content_dir).
+-- Updates and DLC: dumps kept beside the game, in its folder or a folder right below it (e.g.
+-- games_roms\switch\Mario Kart 8 Deluxe\ with the game, its update and its DLC). Saber finds them (by
+-- the [title id] in their names, else the .nsp's own header) and hands them over as
+-- ctx.content = { {path, file, kind = "update" | "dlc", title_id, version, on}, ... }; the game's
+-- Mods menu > UPDATES & DLC turns each one on or off. (An older Saber sends no ctx.content: then the
+-- folder is used when it holds "<Game> [<title id>].nsp" files of the game.)
+--   * Eden's External Content folders (Settings > General) load updates / DLC from a folder and the
+--     folders below it without installing them to NAND: the game's folder is added to that list
+--     ([UI] Paths\external_content_dirs\<n>\path). Only ever adds; Eden skips folders that are gone.
+--     A game at the root of a drive is reached through a folder link instead
+--     (<eden data>\saber_drives\G, see content_dir).
+--   * What is switched off goes into Eden's own Add-ons list for the game ([DisabledAddOns]): an
+--     update by its version ("Update@<version>"; "Update" when no update is on), DLC all together
+--     ("DLC", when none is on: Eden has no switch per DLC). Saber only touches those entries, so
+--     mods turned off in Eden stay off.
 
 local EXT = "Paths\\external_content_dirs\\"
+local ADDONS = "DisabledAddOns"
 
--- The 16-hex title ID in a file name, upper case.
-local function title_id(name)
-    local id = name:match("%[(%x+)%]")
-    if id and #id == 16 then return id:upper() end
-end
 
--- An update or DLC of the game `tid` in `dir`: same first 12 digits, another title ID.
-local function has_extra_content(dir, tid)
-    for _, name in ipairs(List_Dir(dir)) do
-        local ext = name:lower():match("%.(%w+)$")
-        local id = title_id(name)
-        if (ext == "nsp" or ext == "xci") and id and id ~= tid and id:sub(1, 12) == tid:sub(1, 12) then
-            return true
+-- The entries of a game's disabled list that are Saber's to set (the rest are the player's, from Eden).
+local function content_entry(d) return d == "Update" or d == "DLC" or d:match("^Update@%d+$") ~= nil end
+
+-- What Eden should leave out for this game's content.
+local function disabled_for(content)
+    local out, update_on, update_any, dlc_on, dlc_off = {}, false, false, false, false
+    for _, c in ipairs(content) do
+        if c.kind == "update" then
+            update_any = true
+            if c.on then update_on = true
+            elseif c.version then out[#out + 1] = "Update@" .. math.tointeger(c.version)
+            else print("Eden: can't turn off " .. c.file .. " alone (no [v...] version in its name)") end
+        elseif c.kind == "dlc" then
+            if c.on then dlc_on = true else dlc_off = true end
         end
     end
-    return false
+    if update_any and not update_on then out = { "Update" } end
+    if dlc_off and not dlc_on then out[#out + 1] = "DLC" end
+    if dlc_off and dlc_on then print("Eden: loads all of the game's DLC (it can't turn single DLC off)") end
+    return out
+end
+
+-- [DisabledAddOns]: 1\title_id=<decimal>, 1\disabled\1\d="Update@196608", ..., sizes, and Qt's
+-- "\default=false" beside each value (Eden ignores values still marked default).
+local function apply_disabled(tid, want)
+    local id = tostring(math.tointeger(tonumber(tid, 16)))
+    local n = tonumber(Ini_Get(cfg(), ADDONS, "size")) or 0
+    local slot
+    for i = 1, n do
+        if unquote(Ini_Get(cfg(), ADDONS, i .. "\\title_id")) == id then slot = i break end
+    end
+    local list = {}
+    if slot then
+        for j = 1, tonumber(Ini_Get(cfg(), ADDONS, slot .. "\\disabled\\size")) or 0 do
+            local d = unquote(Ini_Get(cfg(), ADDONS, slot .. "\\disabled\\" .. j .. "\\d"))
+            if d and d ~= "" and not content_entry(d) then list[#list + 1] = d end
+        end
+    elseif #want == 0 then
+        return
+    end
+    for _, d in ipairs(want) do list[#list + 1] = d end
+    slot = slot or n + 1
+    local t = { [slot .. "\\title_id"] = id, [slot .. "\\title_id\\default"] = false, [slot .. "\\disabled\\size"] = #list }
+    for j, d in ipairs(list) do
+        t[slot .. "\\disabled\\" .. j .. "\\d"] = '"' .. d .. '"'
+        t[slot .. "\\disabled\\" .. j .. "\\d\\default"] = false
+    end
+    if slot > n then t.size = slot end
+    return Ini_Set(cfg(), ADDONS, t)
 end
 
 -- The folder to give Eden for `dir`: itself, or for a drive's root ("G:") a link to it, since Eden
@@ -222,24 +265,36 @@ local function content_dir(dir)
     return link
 end
 
-local function apply_content(ctx)
-    local tid = (ctx.serial or ""):upper()
-    local dir = (ctx.rom or ""):match("^(.*)[\\/][^\\/]+$")
-    if #tid ~= 16 or not dir then return end
-    -- a drive's root: "G:" alone would be a path relative to this script's folder
-    local listed = dir:match("^%a:$") and dir .. "\\" or dir
-    if not has_extra_content(listed, tid) then return end
+-- Adds the game's folder (or its drive link) to Eden's External Content folders, once; an old bare
+-- drive root entry, which Eden can't read, is rewritten to the link.
+local function add_content_dir(dir)
     local want = content_dir(dir)
     local n = tonumber(Ini_Get(cfg(), "UI", EXT .. "size")) or 0
     for i = 1, n do
         local have = unquote(Ini_Get(cfg(), "UI", EXT .. i .. "\\path"))
         if same_path(have, want) then return end
-        if want ~= dir and same_path(have, dir) then -- the bare drive root, which Eden can't read
+        if want ~= dir and same_path(have, dir) then
             Ini_Set(cfg(), "UI", EXT .. i .. "\\path", (want:gsub("\\", "/")))
             return
         end
     end
     Ini_Set(cfg(), "UI", { [EXT .. (n + 1) .. "\\path"] = (want:gsub("\\", "/")), [EXT .. "size"] = n + 1 })
+end
+
+local function apply_content(ctx)
+    local content = ctx.content or {}
+    local tid = (ctx.serial or ""):upper()
+    local dir = (ctx.rom or ""):match("^(.*)[\\/][^\\/]+$")
+    if not dir then return end
+    local valid = #tid == 16 and tid:match("^%x+$") ~= nil
+    -- a drive's root: "G:" alone would be a path relative to this script's folder
+    local listed = dir:match("^%a:$") and dir .. "\\" or dir
+    if ctx.content == nil then -- an older Saber: look for the game's [title id] files
+        if valid and has_extra_content(listed, tid) then add_content_dir(dir) end
+        return
+    end
+    if #content > 0 then add_content_dir(dir) end
+    if valid then apply_disabled(tid, disabled_for(content)) end
 end
 
 -- ---------------------------------------------------------------------------

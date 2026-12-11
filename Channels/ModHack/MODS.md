@@ -246,6 +246,14 @@ return {
 	-- the games come from the game folders' <site>.ini (above); a `games` list of the same fields
 	-- ({ platform, ids, name, site_id, ... }) still works for a site kept outside the catalog
 	sorts = { { id = "Generic_MostDownloaded", name = "Most downloaded" }, ... },  -- optional
+	-- optional: the player's library games of these platforms get the site too, looked up by name
+	platforms = { "pc" },
+	find_game = function(s, q)           -- q = { title, platform }; nil when the site doesn't have it
+		return s.best_match(q.title, { { site_id = 119, name = "Helldivers 2", image = nil }, ... })
+	end,
+	settings = {                         -- optional: what the player gives it (an API key, a cookie)
+		{ key = "api_key", name = "API key", help = "Create one on ...", url = "https://...", url_label = "Get a key" },
+	},
 
 	discover = function(s)               -- optional: games the site itself lists, fetched once per refresh
 		return { { platform, name, site_id, ids = { ... }, image, description, nsfw, adult, guess }, ... }
@@ -260,8 +268,12 @@ return {
 	details = function(s, game, id)
 		return { name, author, version, category, summary, description, images = { url, ... },
 		         homepage, updated, nsfw,
-		         files = { { id, name, size, url, date, version, description, flagged }, ... },  -- newest first
+		         files = { { id, name, size, url, date, version, description, flagged,
+		                     headers = { ... }?, needs = "api_key"?, needs_text? }, ... },  -- newest first
 		         links = { url, ... } }  -- downloads on pages ModHack can't fetch (offered to open)
+	end,
+	resolve = function(s, game, file)     -- optional: right before downloading (expiring / per-visit links)
+		return "https://..."  -- or { url = "https://...", headers = { Cookie = "..." } }
 	end,
 	categories = function(s, game, parent)  -- optional; parent = nil: the top ones
 		return { { id, name, count, more = has_subcategories }, ... }
@@ -278,9 +290,36 @@ returns the replies; `opts` = `{ stop = { text, ... }, count, timeout, partial =
 it returns `replies, err` instead of raising), `s.step()` (yield one frame in a long loop),
 `s.decode(json)`, `s.encode(value)` (for a URL query), `s.html_text(html)` (plain paragraphs),
 `s.cache_read(name)` / `s.cache_write(name, text)` / `s.cache_stamp(name)` / `s.cache_age(name)`
-(seconds since stamped, nil = never; files in `SAVE_DIR/cache/sites/<site>/`), `s.log(text)`. Raise an
+(seconds since stamped, nil = never; files in `SAVE_DIR/cache/sites/<site>/`), `s.norm(name)` (lowercase words, for comparing titles),
+`s.best_match(title, candidates)` (the candidate whose `name` is the title, else the closest longer /
+shorter one), `s.setting(key)` / `s.need(key, text)` (site settings, below), `s.log(text)`. Raise an
 error to fail; the player sees the message. Installed site mods are listed in `installed.txt` under
 `@<site>/<platform>/<game id>/<mod id>`; a newer file on the site shows the mod as **Update**.
+
+A game in `games` can also carry `match = function(e) return true end` (e = a library game: `title`,
+`file`, `root`...) for games IDs and names can't pin down (a patch for one particular release); ModHack
+tries it after the IDs.
+
+**Site settings.** `s.setting(key)` reads one of the site's `settings` (nil when not set; kept in
+`SAVE_DIR/sites.ini`, never in the channel folder); the browser has a button to add / change the first
+one. `s.need(key, text)` stops with "needs <setting>": the browser shows an **Enter <setting>** card, and
+an install that fails that way offers the same button. A file with `needs = key` asks for the setting
+(showing `needs_text`) before downloading. A download that turns out to be a web page (an expired login,
+a mirror page) fails with a message saying so instead of being unpacked.
+
+**Not found.** When `find_game` finds nothing for a library game, the browser offers **Search <site>**
+with another name; lookups are cached in `CACHE/site_games.ini` (misses are retried after 3 days).
+
+### The sites
+
+| Script | Games | Needs | Notes |
+|---|---|---|---|
+| `gamebanana.lua` | its listed games (catalog `gamebanana.ini`) | - | API; archive contents before downloading |
+| `degmods.lua` | the PC games it has mods for (`discover`) | - | Nostr over WebSocket (below) |
+| `unburger.lua` | Unburger's games (Xenoblade, NieR, Fire Emblem GBA, Chrono Trigger DS, PC visual novels...) | - | one JSON blob on unburger.dev; games matched by hand (`match`); downloads from GitHub releases; Switch 2 builds skipped |
+| `moddb.lua` | any PC game on ModDB (by name) | - | HTML; **Mods** (whole mods, all their files) + addon categories; downloads go through ModDB's per-visit mirror link (`resolve`) |
+| `ayakamods.lua` | any PC game on AyakaMods (by name) | login cookie | HTML (XenForo); downloads are members-only, so the player's `xf_user` cookie goes with them (`resolve`); no guest search, so a search filters the game's pages (6 per load) |
+| `modio.lua` | any PC game on mod.io (by name) | API key | REST API; tag groups as categories; download links expire, so `resolve` asks for a fresh one; files flagged by mod.io's virus scan say so |
 
 ### Games a site lists itself (`discover`)
 

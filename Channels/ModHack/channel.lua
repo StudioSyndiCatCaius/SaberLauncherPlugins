@@ -33,6 +33,9 @@
 -- applies at boot), cartridge hacks patch the ROM as hard mods.
 -- DEG Mods (sites/degmods.lua, Nostr over WebSocket) adds the PC games it has mods for (discover());
 -- PC mods are copied into the game's folder as hard mods (installers.lua pcfiles).
+-- Sites that search their own games (find_game: ModDB, mod.io, AyakaMods) get a Browse button on every
+-- game of their platforms in the library; the site's page for it is looked up when opened. Site settings
+-- (an API key, a login cookie) are kept in SAVE_DIR/sites.ini and asked for when a site needs them.
 -- Adult-only mods (site items / details marked nsfw) are filtered by the NSFW dropdown (Hide NSFW / Show All /
 -- Show Only NSFW; 18+ prompt, SAVE_DIR/settings.ini); Hide mod drops a mod from the lists (SAVE_DIR/hidden.txt,
 -- HIDDEN tab to unhide).
@@ -91,6 +94,8 @@ local tasks = {}      -- background coroutines (site calls): { co, done }
 -- site mod counts for the tiles: map = "<site>/<site game id>" -> { n, t } (cache/counts.txt, a day);
 -- busy = a count being asked; failed = keys a site couldn't count this session
 local cnt = { map = nil, busy = false, failed = {}, file = CACHE .. "/counts.txt", ttl = 24 * 3600 }
+local ask_text = nil  -- the one-line input popup: { title, help, text, placeholder, url, url_label, note, save }
+local open_site_setting -- (site settings, below)
 local file_pick = nil -- site mod whose "Which file?" menu is open
 local nsfw_mode = "hide" -- adult-only mods: "hide" (default) | "all" | "only" (settings.ini nsfw=)
 local drop = nil         -- the open dropdown: { id, r (its button), items, cur, pick }
@@ -99,6 +104,10 @@ local favorites = {}    -- game key -> true: the player's favorite games (favori
 local game_sort = 1     -- the game grid's order: GAME_SORTS index (settings.ini sort=)
 -- the player's choices (prefs section): its files and functions, one table (Lua allows 200 locals here)
 local P = { SETTINGS = SAVE_DIR .. "/settings.ini", HIDDEN = SAVE_DIR .. "/hidden.txt", FAVORITES = SAVE_DIR .. "/favorites.txt" }
+-- site settings / lookups (kept in P: the main chunk is at Lua's 200-locals limit)
+P.SITE_INI = SAVE_DIR .. "/sites.ini"            -- [site id] key = value (API keys, cookies)
+P.SITE_GAMES = CACHE .. "/site_games.ini"        -- [site id] <platform>/<name> = what find_game found
+P.SITE_MISS_DAYS = 3                             -- a game a site didn't have is looked up again after this
 local GAME_SORTS = { { id = "az", name = "A to Z" }, { id = "mods", name = "Most mods" }, { id = "za", name = "Z to A" } }
 
 local has_library = Library_Games ~= nil
@@ -232,12 +241,55 @@ local function web_ws(url, send, opts)
 	error("Couldn't reach " .. url .. " (" .. tostring(res.a) .. ")", 0)
 end
 
--- What a site script's functions get as `s` (MODS.md, sites); one per site (its cache folder).
+-- A game name for comparing: lower case, no (tm) / (r) / (c) or "(2016)"-style years, "&" = "and",
+-- letters and digits only, single spaces, no leading "the".
+function P.title_words(s)
+	s = tostring(s or ""):lower()
+	s = s:gsub("\226\132\162", ""):gsub("\194\174", ""):gsub("\194\169", ""):gsub("%(%d%d%d%d%)", ""):gsub("&", " and ")
+	s = s:gsub("[^%w]+", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub("^the ", "")
+	return s
+end
+
+-- The candidate ({name = ...}) that is the game called `title`: the same name, else the shortest name
+-- that starts with it ("the witcher 3" -> "The Witcher 3: Wild Hunt"), else the longest one it starts
+-- with ("Half-Life 2 GOTY" -> "Half-Life 2"). nil when none is close.
+function P.best_match(title, cands)
+	local want = P.title_words(title)
+	if want == "" then return nil end
+	local longer, shorter
+	for _, c in ipairs(cands or {}) do
+		local n = P.title_words(c.name)
+		if n == want then return c end
+		if n ~= "" and n:sub(1, #want + 1) == want .. " " and (not longer or #n < #P.title_words(longer.name)) then longer = c end
+		if n ~= "" and want:sub(1, #n + 1) == n .. " " and (not shorter or #n > #P.title_words(shorter.name)) then shorter = c end
+	end
+	return longer or shorter
+end
+
+
+-- A site's setting (sites.ini), nil when not set.
+function P.site_setting(site, key)
+	local v = Ini_Get(P.SITE_INI, site.id, key)
+	if v and v ~= "" then return v end
+end
+
+-- The site's description of a setting ({ key, name, help, url }).
+function P.setting_def(site, key)
+	for _, st in ipairs(type(site.def.settings) == "table" and site.def.settings or {}) do
+		if st.key == key then return st end
+	end
+	return { key = key, name = key }
+end
+
+-- What a site script's functions get as `s` (MODS.md, sites); one per site (its cache folder, its
+-- settings: s.setting(key), and s.need(key, text), which stops with an error the browser turns into an
+-- "Enter <setting>" card).
 local function site_ctx(site)
 	if site.ctx then return site.ctx end
 	local dir = CACHE .. "/sites/" .. site.id
 	site.ctx = {
 		get = web_get, json = web_json, ws = web_ws, decode = Json_Decode, encode = encode, html_text = html_text,
+		norm = P.title_words, best_match = P.best_match,
 		step = K.step,
 		-- small files of the site's own, kept between sessions (SAVE_DIR/cache/sites/<site>/<name>)
 		cache_read = function(name) return K.read(dir .. "/" .. safe(name)) end,
@@ -248,8 +300,17 @@ local function site_ctx(site)
 		end,
 		cache_stamp = function(name) return K.write(dir .. "/" .. safe(name) .. ".time", tostring(os.time())) end,
 		log = function(text) saber.log("ModHack " .. site.id .. ": " .. tostring(text)) end,
+		site = site.id,
+		setting = function(key) return P.site_setting(site, key) end,
+		need = function(key, text) error({ need = key, text = text }, 0) end,
 	}
 	return site.ctx
+end
+
+-- An error's text, s.need's tables too.
+function P.err_text(e)
+	if type(e) == "table" then return tostring(e.text or ("needs " .. tostring(e.need))) end
+	return clean_err(e)
 end
 
 -- Runs fn in a coroutine resumed every frame (pump_tasks); done(ok, result_or_error) when it ends.
@@ -264,8 +325,8 @@ local function pump_tasks()
 		local ok, res = coroutine.resume(t.co)
 		if not ok or coroutine.status(t.co) == "dead" then
 			table.remove(tasks, i)
-			if not ok then saber.log("ModHack: " .. tostring(res)) end
-			if t.done then t.done(ok, ok and res or clean_err(res)) end
+			if not ok then saber.log("ModHack: " .. P.err_text(res)) end
+			if t.done then t.done(ok, ok and res or (type(res) == "table" and res or clean_err(res))) end
 		end
 	end
 end
@@ -410,6 +471,11 @@ local function matches(g, e)
 	end
 	-- a site game's name, punctuation aside (g.norm: attach_site_game)
 	if g.norm and e.title and e.title ~= "" and g.norm[(e.title:lower():gsub("[^%w]", ""))] then return true end
+	-- a site game's own test (match = function(e)), for games ids can't pin down
+	for _, fn in ipairs(g.matchers or {}) do
+		local ok, yes = pcall(fn, e)
+		if ok and yes then return true end
+	end
 	return false
 end
 
@@ -717,6 +783,13 @@ local function attach_site_game(site, sg)
 	end
 	if not g then return end
 	for id in pairs(ids) do g.ids[id] = true end
+	-- a site game's own test (match = function(e)), for games ids can't pin down (matches())
+	if type(sg.match) == "function" then
+		g.matchers = g.matchers or {}
+		local have = false
+		for _, fn in ipairs(g.matchers) do if fn == sg.match then have = true end end
+		if not have then g.matchers[#g.matchers + 1] = sg.match end
+	end
 	if name and name ~= "" then
 		g.norm = g.norm or {}
 		g.norm[name] = true
@@ -773,10 +846,47 @@ local function discover_sites()
 	end
 end
 
+-- Sites that search their own games (find_game + platforms): every library game of those platforms gets
+-- their Browse button, on its catalog game or on a new one. The site's page for it is looked up when the
+-- player opens it (P.site_lookup).
+local function attach_library_sites()
+	for _, site in ipairs(sites) do
+		local def = site.def
+		if type(def.find_game) == "function" and type(def.platforms) == "table" then
+			local plats = {}
+			for _, p in ipairs(def.platforms) do plats[p] = true end
+			for _, e in ipairs(library) do
+				local plat = (e.platform == nil or e.platform == "") and "pc" or e.platform
+				if plats[plat] and e.title and e.title ~= "" and not (plat == "pc" and e.kind == "rom") then
+					local g
+					for _, have in ipairs(games) do
+						if have.platform == plat and matches(have, e) then g = have break end
+					end
+					if not g then
+						local folder = K.clean_name(e.title)
+						g = { key = plat .. "/" .. folder, platform = plat, folder = folder, name = e.title, description = "",
+							ids = { [e.title:lower()] = true }, mods = {}, files = {} }
+						games[#games + 1] = g
+					end
+					g.lib_entry = g.lib_entry or e
+					local have = false
+					for _, x in ipairs(g.sites or {}) do if x.site == site then have = true end end
+					if not have then
+						g.sites = g.sites or {}
+						g.sites[#g.sites + 1] = { site = site,
+							game = { platform = plat, ids = { e.title:lower() }, name = e.title, search = e.title, lookup = true } }
+					end
+				end
+			end
+		end
+	end
+end
+
 function loading_done()
 	pending = pending - 1
 	if pending > 0 then return end
 	attach_sites()
+	attach_library_sites()
 	-- Games/ also holds games that only have Saber data (a preconfig.lua...): nothing to show here
 	local kept = {}
 	for _, g in ipairs(games) do
@@ -1211,7 +1321,8 @@ local function make_ctx(m, stage, target, extra)
 	-- Saves a game file before the mod changes it (only when working on the original: a copy can just
 	-- be deleted). Remove puts every backed-up file back.
 	ctx.backup = function(path)
-		if ctx.is_copy or not Exists(path) or ctx.backups[path] then return true end
+		if ctx.is_copy or ctx.backups[path] then return true end
+		if not Exists(path) then return ctx.track_new(path) end -- a file the mod adds: Remove deletes it
 		local saved = bdir .. "/" .. (#ctx.backups + 1) .. "_" .. safe(K.base_of(path))
 		local ok, err = K.copy_file(path, saved)
 		if not ok then error("Couldn't back up " .. path .. ": " .. tostring(err)) end
@@ -1366,8 +1477,16 @@ local function install_job(m, target, plan)
 			local name = K.clean_name(m.file or m.url:gsub("[?#].*$", ""):match("([^/]+)$") or "download")
 			download = stage .. "/dl/" .. (name ~= "" and name or "download")
 			Make_Dir(stage .. "/dl")
+			-- a site whose links expire or need asking first (resolve), or need the player's cookie (headers)
+			local headers = m.dl_file and m.dl_file.headers
+			if m.src and m.dl_file and type(m.src.site.def.resolve) == "function" then
+				job.phase, job.frac = "Asking " .. m.src.site.name .. " for the download...", -1
+				local r = m.src.site.def.resolve(site_ctx(m.src.site), m.src.game, m.dl_file)
+				if type(r) == "string" then m.url = r
+				elseif type(r) == "table" then m.url, headers = r.url or m.url, r.headers or headers end
+			end
 			job.phase, job.frac = "Downloading " .. K.base_of(download) .. "...", -1
-			local dl_ok, dl_err = Download(m.url, download)
+			local dl_ok, dl_err = Download(m.url, download, headers)
 			if not dl_ok then error("Couldn't start the download: " .. tostring(dl_err)) end
 			local st = wait_for(function()
 				local s = Download_Status(download)
@@ -1375,6 +1494,17 @@ local function install_job(m, target, plan)
 				if not s or s.state == "done" or s.state == "failed" then return s or false end
 			end)
 			if not st or st.state ~= "done" then error("The download failed: " .. tostring(st and st.error or "cancelled")) end
+			-- a login page / "pick a mirror" page instead of the file (an expired cookie, a site change)
+			local fh = io.open(download, "rb")
+			local head = fh and fh:read(512) or ""
+			if fh then fh:close() end
+			if head:match("^%s*<!") or head:match("^%s*<[hH][tT][mM][lL]") then
+				local where = m.src and m.src.site.name or "The site"
+				local need = m.dl_file and m.dl_file.needs
+				error({ need = need, text = where .. " sent a web page instead of the file" ..
+					(need and (" (your " .. P.setting_def(m.src.site, need).name .. " may have expired)") or "") ..
+					". Open the mod's page to download it." }, 0)
+			end
 			job.phase, job.frac = "Unpacking...", -1
 			coroutine.yield()
 			unpack(download, stage .. "/files")
@@ -1442,8 +1572,16 @@ local function install_job(m, target, plan)
 	cleanup()
 	if not ok then
 		if made_copy then K.remove(made_copy.root) end
-		err = tostring(err):gsub("^.-:%d+: ", "")
-		if err ~= "cancelled" then Dialog_Info("Couldn't install " .. m.name .. ":\n" .. err, { "OK" }) end
+		local need = type(err) == "table" and err.need
+		err = type(err) == "table" and P.err_text(err) or tostring(err):gsub("^.-:%d+: ", "")
+		if need and m.src then
+			local st = P.setting_def(m.src.site, need)
+			Dialog_Info("Couldn't install " .. m.name .. ":\n" .. err, { "Enter " .. st.name, "OK" }, function(i)
+				if i == 1 then open_site_setting(m.src.site, need) end
+			end)
+		elseif err ~= "cancelled" then
+			Dialog_Info("Couldn't install " .. m.name .. ":\n" .. err, { "OK" })
+		end
 		return
 	end
 	if m.type == "hard" then Rescan_Library() end
@@ -1666,7 +1804,7 @@ local function check_file(m, f)
 			m.checks[f] = I.check(m.method, paths, I.hints(m.src.game))
 		else
 			m.checks[f] = nil
-			if not ok then saber.log("ModHack: contents of " .. tostring(f.name) .. ": " .. tostring(paths)) end
+			if not ok then saber.log("ModHack: contents of " .. tostring(f.name) .. ": " .. P.err_text(paths)) end
 		end
 	end)
 end
@@ -1680,7 +1818,7 @@ local function load_details(m)
 	m.details = "loading"
 	spawn(function() return m.src.site.def.details(site_ctx(m.src.site), m.src.game, m.id) end, function(ok, d)
 		if not ok or type(d) ~= "table" then
-			m.details, m.details_err = "failed", tostring(d)
+			m.details, m.details_err = "failed", P.err_text(d)
 			return
 		end
 		m.details = "done"
@@ -1705,7 +1843,7 @@ end
 -- Installs one download of a site mod.
 local function install_site_file(m, f)
 	if busy() then return end
-	m.url, m.file, m.dl_size = f.url, f.name, f.size
+	m.url, m.file, m.dl_size, m.dl_file = f.url, f.name, f.size, f
 	if m.type == "hard" then return install_to_library(m) end
 	if not registry[m.key] then -- a folder of its own in APP/mods/<platform>/<Game>/
 		local base = K.clean_name(m.name)
@@ -1720,11 +1858,20 @@ local function install_site_file(m, f)
 	start_job(m, install_job, nil, nil)
 end
 
--- A download picked: warns first when its contents check failed or the site flagged it.
+-- A download picked: asks for a setting the site needs to download it (f.needs = its key, f.needs_text
+-- = why), warns when its contents check failed or the site flagged it.
 local function confirm_site_file(m, f)
 	local c = m.checks[f]
 	local site = m.src.site.name
-	if f.flagged then
+	if f.needs and not P.site_setting(m.src.site, f.needs) then
+		local st = P.setting_def(m.src.site, f.needs)
+		local opts = { "Enter " .. st.name, "Cancel" }
+		if m.homepage then table.insert(opts, 2, "Open web page") end
+		Dialog_Info(f.needs_text or (site .. " needs your " .. st.name .. " to download " .. f.name .. "."), opts, function(i)
+			if i == 1 then open_site_setting(m.src.site, f.needs, function() confirm_site_file(m, f) end) end
+			if i == 2 and opts[2] == "Open web page" then Open_Url(m.homepage) end
+		end)
+	elseif f.flagged then
 		Dialog_Info(site .. "'s virus scan says \"" .. tostring(f.flagged) .. "\" for " .. f.name .. ". Install it anyway?",
 			{ "Install anyway", "Cancel" }, function(i) if i == 1 then install_site_file(m, f) end end)
 	elseif c and not c.ok then
@@ -1798,7 +1945,8 @@ local function browse_fetch(reset)
 		if b.gen ~= gen then return end
 		b.loading = false
 		if not ok or type(res) ~= "table" then
-			b.err, b.more = tostring(res), false
+			b.err, b.more = P.err_text(res), false
+			b.need = type(res) == "table" and res.need or nil
 			return
 		end
 		local items = type(res.items) == "table" and res.items or {}
@@ -1830,13 +1978,76 @@ local function browse_cats(parent)
 	end)
 end
 
-local function open_browse(g, i)
-	browse = { src = g.sites[i], src_i = i, g = g, items = {}, page = 0, more = true, gen = 0, search = "", typed = "",
-		sort = 1, cats = {}, focus_grid = true }
-	mod_page = nil
-	want_focus = "b_cats" -- the grid takes it once the first page is in (browse_view)
+-- The site's page for a library game it searches itself (src.game.lookup): find_game once, cached in
+-- P.SITE_GAMES (a miss is asked again after P.SITE_MISS_DAYS). query = the name to look for (default: the
+-- game's). done(found, err, raw_err) when known.
+function P.site_lookup(src, done, query)
+	local sg, site = src.game, src.site
+	if not sg.lookup or (sg.site_id and not query) then return done(true) end
+	local ckey = sg.platform .. "/" .. P.title_words(sg.search)
+	local function apply(r)
+		sg.site_id, sg.site_name, sg.image = r.site_id, r.name, r.image
+		if r.description and sg.description == nil then sg.description = r.description end
+	end
+	local cached = not query and Ini_Get(P.SITE_GAMES, site.id, ckey)
+	if cached and cached ~= "" then
+		local miss = cached:match("^%-(%d+)$")
+		if not miss then
+			local id, name, image = cached:match("^(.-)\t(.-)\t(.*)$")
+			if id then
+				apply({ site_id = tonumber(id) or id, name = name, image = image ~= "" and image or nil })
+				return done(true)
+			end
+		elseif os.time() - tonumber(miss) < P.SITE_MISS_DAYS * 86400 then
+			return done(false, site.name .. " has no page for " .. sg.search .. " (searched for \"" .. sg.search .. "\").")
+		end
+	end
+	spawn(function()
+		return site.def.find_game(site_ctx(site), { title = query or sg.search, platform = sg.platform })
+	end, function(ok, r)
+		if ok and type(r) == "table" and r.site_id then
+			apply(r)
+			Ini_Set(P.SITE_GAMES, site.id, ckey, tostring(r.site_id) .. "\t" .. tostring(r.name or "") .. "\t" .. tostring(r.image or ""))
+			done(true)
+		elseif ok then
+			if not query then Ini_Set(P.SITE_GAMES, site.id, ckey, "-" .. os.time()) end
+			done(false, site.name .. " has no page for " .. (query or sg.search) .. ".")
+		else
+			done(false, P.err_text(r), r)
+		end
+	end)
+end
+
+function P.browse_start(b)
+	b.err, b.need, b.missing = nil, nil, nil
+	if b.cats.top and #b.cats.top == 0 then b.cats.top = nil end
 	browse_fetch(true)
 	browse_cats(nil)
+end
+
+local function open_browse(g, i, query)
+	local b = { src = g.sites[i], src_i = i, g = g, items = {}, page = 0, more = true, gen = 0, search = "", typed = "",
+		sort = 1, cats = {}, focus_grid = true }
+	browse = b
+	mod_page = nil
+	want_focus = "b_cats" -- the grid takes it once the first page is in (browse_view)
+	if b.src.game.lookup and (query or not b.src.game.site_id) then
+		b.finding, b.more = true, false
+		P.site_lookup(b.src, function(found, err, raw)
+			if browse ~= b then return end
+			b.finding = false
+			if found then
+				b.more = true
+				P.browse_start(b)
+			else
+				b.err = err
+				b.need = type(raw) == "table" and raw.need or nil
+				b.missing = not raw -- not found (rather than failed): offer to search by another name
+			end
+		end, query)
+	else
+		P.browse_start(b)
+	end
 end
 
 -- Opens a game's page with the cursor on its top mod, or, when all its mods are on sites, on the
@@ -1891,6 +2102,11 @@ local function lib_art(e)
 		for _, c in ipairs(cands) do if Exists(c) then art_cache[key] = c break end end
 	end
 	return art_cache[key] or nil
+end
+
+-- A catalog game's art: its own, else (a game a site found from the library) the library game's.
+function P.game_art(g)
+	return g.art or (g.lib_entry and lib_art(g.lib_entry)) or nil
 end
 
 -- A picture (file or URL) or, while it loads / when there's none, the title's initials.
@@ -2407,7 +2623,7 @@ local function list_page(body)
 	elseif not has_library then
 		Draw_Text_Fit("This Saber can't list your library: hard mods need a newer Saber.", line.x, line.y, line.w, 16, "warn")
 	else
-		Draw_Text_Fit(#list .. (#list == 1 and " game" or " games") .. (tab == 1 and " in your library with mods" or " in the catalog"),
+		Draw_Text_Fit(#list .. (#list == 1 and " game" or " games") .. (tab == 1 and " in your library with mods or mod sites" or " in the catalog"),
 			line.x, line.y, line.w, 16, "muted")
 	end
 
@@ -2427,7 +2643,7 @@ local function list_page(body)
 	local picked = Gui_Grid("games", rest, #list, { cols = cols, cell_h = tile_h(rest.w, cols, 18), gap = 18 }, function(i)
 		local g = list[i]
 		local n = installed_count(g)
-		local t = { title = g.name, image = g.art }
+		local t = { title = g.name, image = P.game_art(g) }
 		t.sub = platform_name(g.platform)
 		if #g.mods > 0 or not g.sites then t.sub = t.sub .. "  ·  " .. #g.mods .. (#g.mods == 1 and " mod" or " mods") end
 		local named = {}
@@ -2466,7 +2682,7 @@ local function game_view(body)
 
 	-- right: art + facts
 	local art_r, rest = Gui_Cut(side, "top", math.floor(side.w * 9 / 16), 16)
-	art(art_r, g.art, g.name, "cover", 14)
+	art(art_r, P.game_art(g), g.name, "cover", 14)
 	local names = {}
 	for _, e in ipairs(mine) do names[#names + 1] = e.title end
 	facts(rest, fact_rows({
@@ -2577,6 +2793,16 @@ local function browse_view(body)
 	local nsfw_r, search_r = Gui_Cut(bar, "right", 215, 12)
 	nsfw_button("b_nsfw", nsfw_r)
 	bar = search_r
+	local setting = type(site.def.settings) == "table" and site.def.settings[1] or nil
+	if setting then -- the site's API key / login cookie, to change it later
+		local set_r
+		set_r, bar = Gui_Cut(bar, "right", 210, 12)
+		search_r = bar
+		local label = (P.site_setting(site, setting.key) and "Change " or "Add ") .. setting.name
+		if Gui_Button("b_setting", set_r, label, { size = 16 }) then
+			open_site_setting(site, setting.key, function() P.browse_start(b) end)
+		end
+	end
 	if #sorts > 0 then
 		local sort_r
 		sort_r, search_r = Gui_Cut(bar, "right", 270, 12)
@@ -2609,14 +2835,26 @@ local function browse_view(body)
 	end
 
 	if #b.items == 0 then
-		if b.loading then
+		if b.finding then
+			Gui_Progress(Gui_Center(rest, 520, 40), -1, "Finding " .. g.name .. " on " .. site.name .. "...")
+		elseif b.loading then
 			Gui_Progress(Gui_Center(rest, 420, 40), -1, "Loading " .. site.name .. "...")
-		elseif b.err then
-			if empty_card(rest, "Couldn't load " .. site.name, b.err, "Try again") then
-				if b.cats.top and #b.cats.top == 0 then b.cats.top = nil end
-				browse_cats(nil)
-				browse_fetch(true)
+		elseif b.need then
+			local st = P.setting_def(site, b.need)
+			if empty_card(rest, site.name .. " needs your " .. st.name, b.err, "Enter " .. st.name) then
+				open_site_setting(site, b.need, function() if browse == b then open_browse(g, b.src_i) end end)
 			end
+		elseif b.missing then
+			if empty_card(rest, "Not found on " .. site.name, tostring(b.err) .. " It may go by another name there.",
+				"Search " .. site.name) then
+				ask_text = { title = "Find " .. g.name .. " on " .. site.name, text = g.name, placeholder = "Game name on " .. site.name,
+					help = "Type the game's name as " .. site.name .. " has it.",
+					save = function(text) if text ~= "" and browse == b then open_browse(g, b.src_i, text) end end }
+				Gui_Open("ask_text")
+				want_focus = "ask_field"
+			end
+		elseif b.err then
+			if empty_card(rest, "Couldn't load " .. site.name, b.err, "Try again") then open_browse(g, b.src_i) end
 		else
 			empty_card(rest, "No mods here", b.search ~= "" and ("Nothing matches \"" .. b.search .. "\".") or "Nothing in this category.")
 		end
@@ -2644,6 +2882,60 @@ local function browse_view(body)
 	end
 	if seen >= #b.items - cols * 2 then browse_fetch(false) end
 	if picked then open_mod(site_mod(b.src, g, b.items[picked])) end
+end
+
+-- The one-line input popup (a site's API key / cookie, a game's name on a site).
+local function draw_ask_text(w, h)
+	if not ask_text then return end
+	if not Gui_Is_Open("ask_text") then ask_text = nil return end
+	local a = ask_text
+	local open, c = Gui_Popup("ask_text", Gui_Center(Gui_Screen(), math.min(960, w - 120), math.min(480, h - 150)), { title = a.title })
+	if not open then ask_text = nil return end
+	local col = Gui_Column(Gui_Inset(c, 0, 6), 14)
+	if a.help then
+		local lines = math.max(1, math.min(6, #(Text_Wrap(a.help, 16, c.w) or {})))
+		Gui_Label(col:next(lines * 22), a.help, { size = 16, color = "muted", wrap = true })
+	end
+	a.text = Gui_TextInput("ask_field", col:next(58), a.text or "", a.placeholder or "")
+	if a.note then
+		local nr = col:next(20)
+		Draw_Text_Fit(a.note, nr.x, nr.y, nr.w, 14, "muted")
+	end
+	col:skip(8)
+	local cells = Gui_Split(col:next(60), "h", a.url and { 2, 1.5, 1 } or { 2, 1 }, 12)
+	local save = accent_button("ask_save", cells[1], "Save")
+	local i = 2
+	if a.url then
+		if Gui_Button("ask_web", cells[2], a.url_label or "Web page") then Open_Url(a.url) end
+		i = 3
+	end
+	local cancel = Gui_Button("ask_cancel", cells[i], "Cancel")
+	local back = Gui_Back()
+	Gui_Popup_End()
+	if save then
+		Gui_Close("ask_text")
+		ask_text = nil
+		a.save((tostring(a.text or ""):gsub("^%s+", ""):gsub("%s+$", "")))
+	elseif cancel or back then
+		Gui_Close("ask_text")
+		ask_text = nil
+	end
+end
+
+-- Asks for a site's setting (its `settings` entry: name, help, url) and keeps it in sites.ini; after()
+-- runs once it's saved.
+open_site_setting = function(site, key, after)
+	local st = P.setting_def(site, key)
+	ask_text = { title = site.name .. ": " .. st.name, help = st.help, text = P.site_setting(site, key) or "",
+		placeholder = st.name, url = st.url, url_label = st.url_label or "Get it",
+		note = "Kept in ModHack's data folder and only sent to " .. site.name .. ". Empty = remove it.",
+		save = function(text)
+			Ini_Set(P.SITE_INI, site.id, key, text ~= "" and text or nil)
+			say(site.name .. ": " .. st.name .. (text ~= "" and " saved." or " removed."))
+			if text ~= "" and after then after() end
+		end }
+	Gui_Open("ask_text")
+	want_focus = "ask_field"
 end
 
 -- "Which download?" for a site mod with several files.
@@ -2950,10 +3242,11 @@ return {
 		toasts(w, h)
 		draw_picker(w, h)
 		draw_file_menu()
+		draw_ask_text(w, h)
 		draw_dropdown(w, h)
 		if Gui_Back() then go_back() end
-		if pick then
-			Gui_Hints({ { "A", "Select" }, { "B", pick.step == "game" and "Cancel" or "Back" } })
+		if pick or ask_text then
+			Gui_Hints({ { "A", "Select" }, { "B", (pick and pick.step ~= "game") and "Back" or "Cancel" } })
 		elseif mod_page or game_page or browse then
 			Gui_Hints({ { "A", "Select" }, { "LB / RB", "Tabs" }, { "B", "Back" } })
 		else
