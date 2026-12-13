@@ -1,7 +1,8 @@
-# PC games match a library game's title or folder name (one per line, case-insensitive)
+# PC games match a library game's title, folder name or exe (one per line, case-insensitive)
 Star Wars Knights of the Old Republic II
 Star Wars: Knights of the Old Republic II
 Star Wars Knights of the Old Republic II - The Sith Lords
 KOTOR 2
 KOTOR II
 swkotor2
+swkotor2.exe

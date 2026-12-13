@@ -1,0 +1,7 @@
+# PC games match a library game's title, folder name or exe (one per line, case-insensitive)
+Star Wars Knights of the Old Republic
+Star Wars: Knights of the Old Republic
+KOTOR
+KOTOR 1
+swkotor
+swkotor.exe

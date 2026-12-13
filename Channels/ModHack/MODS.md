@@ -4,6 +4,9 @@ ModHack reads the `Games/` folder of every repo in its `sources.txt`: the repo's
 shared with Saber's own game data (`preconfig.lua`, see `Games/README.md` at the repo's top). To add a
 mod, add a folder under the game's `mods/` and push. No index file to update.
 
+To try a catalog before pushing it, put the checkout's folder in `sources.txt` (`D:\Github\SaberLauncherPlugins`,
+above the GitHub line): ModHack reads its `Games/` from disk, and installs copy the mod files from there.
+
 ```
 Games/<platform>/<game>/
     gameids.txt          which games this is (required)
@@ -14,10 +17,12 @@ Games/<platform>/<game>/
     preconfig.lua        Saber's setup for the game (not ModHack's: Games/README.md)
     mods/soft/<Mod>/     soft mods
     mods/hard/<Mod>/     hard mods
+    mods/recomp/<Name>/  recomps: new games / apps built from this game (RECOMPS tab)
 ```
 
 ModHack lists a game only when it has mods (or a mod site covers it), so games with only Saber data
-don't show up empty. Repos with the older layout, `Channels/ModHack/mods/<platform>/<game>/<soft|hard>/<Mod>/`,
+don't show up empty (a game that only has recomps, or is only needed by one, still names them in the
+RECOMPS tab). Repos with the older layout, `Channels/ModHack/mods/<platform>/<game>/<soft|hard>/<Mod>/`,
 are still read.
 
 `<platform>` is Saber's platform folder: `pc`, `ps1`, `ps2`, `psp`, `nes`, `snes`, `n64`, `gb`,
@@ -40,6 +45,7 @@ any of these equals a line:
 - ROM file name without extension (`Super Mario World (USA)`)
 - ROM CRC32 (`b19ed489`)
 - the game's title or its folder name: how **PC** games are matched
+- a PC game's exe file name, with or without `.exe` (`swkotor2.exe`, `swkotor2`; newer Sabers)
 
 Soft mods also use this file: it's copied to `APP/mods/<platform>/<Game>/gameids.txt`, which is how
 Saber finds the mods when the game starts.
@@ -61,6 +67,7 @@ Every file in the mod folder is part of the mod. These are special:
 - `size`: download size in bytes, shown before installing.
 - `homepage`: shown as an "Open web page" button (credit the author!).
 - `crc`: hard mods: the CRC32 of the ROM the patch was made for. A mismatch warns before patching.
+- `requires`, `github`, `asset`: recomps (below).
 
 Changing any file in the mod folder (including `mod.ini`) shows the mod as **Update** for people who
 installed it.
@@ -94,6 +101,39 @@ result is correct; a SNES ROM with a 512-byte copier header is handled. Anything
 `install.lua`.
 
 Remove: a copy is deleted. On the original, the files the mod backed up are put back.
+
+## Recomps (`recomp/<Name>/`)
+
+New games and apps built from a game the player owns: static recompilations, source ports, engine
+mixes that run one game's story in another's engine. They have their own **RECOMPS** tab: a column of
+the games they're built from (with how many use each), a search that matches the recomp's name, its
+author or any game it uses, and tiles saying `from <game> + <game>` with a badge (Installed, Update,
+Needs <game> when one isn't in the library or on a drive). A game's page has a **N recomps built from
+it** button leading there.
+
+A recomp lives in its base game's folder (`Games/pc/sw - kotor 2/mods/recomp/Kotor Academy/`) and installs
+like a soft mod, into `APP/mods/<platform>/<Game>/<Name>/`. Today that means a PC game and a Saber
+**launcher mod** (Saber's `docs/mods.md`): `mod.ini` names the recomp's `exe=` (with optional `args=`,
+`workdir=`, `console=show`) and an `app.lua` can find the other games it needs and set it up; playing the
+base game then starts the recomp, and its Mods menu switches back. `mod.ini`'s extra fields:
+
+- `requires`: the other games it's built from, comma-separated: a catalog key (`pc/sw - jedi academy`, its
+  `Games/` folder), a catalog game's name, or plain text for things that aren't games in the catalog
+  (`Movie Duels`; shown, not checked).
+- `github` (`owner/repo`) and `asset` (a Lua pattern for the release file, e.g. `windows%-x86_64%.zip$`):
+  every install downloads the latest release with such a file (repos that only make pre-releases: the
+  newest one); `url` is the fallback. ModHack asks for the latest release once a session and shows
+  **Update** when it's newer than the installed one; the installed `mod.ini` gets `version=` from the tag.
+- `size`: the download's size, shown before the release has been asked for.
+
+Install: the download is unpacked (past the single folder archives often wrap everything in) and moved
+into the recomp's folder, its files replacing the old ones and its folders merging with them, so saves,
+settings and data the player put there stay through updates. Then the catalog's files go in (`mod.ini`,
+`app.lua`, thumbnail: they win over the package's), then `install.lua`'s `install` runs for anything
+else (a download from a site ModHack can't fetch, for example; `Kotor Academy/install.lua` unpacks
+Movie Duels from the Downloads folder). A recomp folder that's already there but not from ModHack can be
+installed over the same way (**Install over it**). Remove deletes the whole folder (the dialog says so).
+Large `.zip` downloads (over 200 MB) are unpacked by Windows' `tar.exe` in the background.
 
 ## install.lua
 
@@ -137,7 +177,7 @@ What `m` holds:
 | `m.download` | path of the downloaded file itself (nil without `url`) |
 | `m.game` | hard mods: the target game: `{title, platform, kind, root, rom, file, crc, serial, saber}` (`root == rom` for a loose ROM; `saber` = its `_Saber` folder) |
 | `m.is_copy` | true when installing on a fresh copy |
-| `m.mod_dir` | soft mods: the mod's folder in `APP/mods`, already holding the repo files |
+| `m.mod_dir` | soft mods and recomps: the mod's folder in `APP/mods`, already holding the repo files (a recomp's: its release too) |
 
 | Helper | |
 |---|---|
@@ -349,6 +389,7 @@ lists both and can unhide them. They are kept in `SAVE_DIR/hidden.txt` (a game a
 
 ### The game grid
 
+- Tabs: MY GAMES, ALL GAMES, RECOMPS (above), INSTALLED, HIDDEN.
 - **My games** lists the catalog games you have: the GAMES tab's games (`Library_Games`) and the games
   on Home right now (`Drive_Games`: inserted discs, ROMs and `_Saber` games on USB / SD drives). It
   follows a disc or drive coming or going while ModHack is open (checked every 2 s). Soft mods work

@@ -1,3 +1,4 @@
-# ModHack sources: one per line, "owner/repo", "owner/repo@branch" or a GitHub URL.
+# ModHack sources: one per line, "owner/repo", "owner/repo@branch", a GitHub URL, or a folder on this PC
+# (a checkout such as D:\Github\SaberLauncherPlugins, read from disk: to try a catalog before pushing it).
 # Each repo's Games/ folder is read (layout: MODS.md; older repos' Channels/ModHack/mods/ too). Earlier sources win.
 StudioSyndiCatCaius/SaberLauncherPlugins@main

@@ -1,7 +1,8 @@
 -- ModHack: download game mods and ROM hacks.
 --
 -- Catalog: each source repo's Games/ folder (sources.txt, same format as the Channel Shop; one GitHub
--- tree call per source, cached in SAVE_DIR/cache so the catalog also shows offline). Games/ holds
+-- tree call per source, cached in SAVE_DIR/cache so the catalog also shows offline; a folder path there
+-- = a checkout read from disk, to try a catalog before pushing it). Games/ holds
 -- everything Saber knows about a game in one folder (its ids, its info, Saber's preconfig.lua, its
 -- mods); ModHack reads the ids / info / art and the mods/ folder, see MODS.md:
 --
@@ -13,6 +14,8 @@
 --   .../<Mod>/install.lua                    optional install script (MODS.md); the table it returns
 --                                           may also hold the mod.ini fields, so it can replace mod.ini
 --   .../<Mod>/...                            any other files (a soft mod's mod.lua, a patch...)
+--   Games/<platform>/<Game>/mods/recomp/<Name>/  a RECOMP: a new game / app built from <Game> (a recompilation,
+--                                           a port, an engine mix...); mod.ini adds requires, github, asset
 --
 -- Older source repos with the catalog in Channels/ModHack/mods/<platform>/<Game>/<soft|hard>/<Mod>/
 -- are still read (LEGACY_ROOT).
@@ -21,6 +24,10 @@
 -- the game starts (the game's Mods menu turns them on / off). HARD mods change the game's own files
 -- (ROM patches, files dropped into a PC game folder); ModHack recommends a full copy of the game,
 -- under another name, before one is installed, and keeps backups of what it changes in place.
+-- RECOMPS (their own tab, searchable by the games they're built from: the base game + mod.ini requires=)
+-- install like soft mods, into APP/mods/<platform>/<Game>/<Name>/ as a launcher mod (mod.ini exe=: playing
+-- <Game> starts the recomp), but an update only replaces the files the new package ships, so saves and
+-- data kept in the folder stay; github= / asset= fetch the latest release, which is how updates are noticed.
 --
 -- Installs run as a coroutine resumed once per frame (modkit.lua's K.step() yields), so downloads,
 -- copies and patches never freeze Saber. What ModHack installed is in SAVE_DIR/installed.txt.
@@ -109,6 +116,16 @@ P.SITE_INI = SAVE_DIR .. "/sites.ini"            -- [site id] key = value (API k
 P.SITE_GAMES = CACHE .. "/site_games.ini"        -- [site id] <platform>/<name> = what find_game found
 P.SITE_MISS_DAYS = 3                             -- a game a site didn't have is looked up again after this
 local GAME_SORTS = { { id = "az", name = "A to Z" }, { id = "mods", name = "Most mods" }, { id = "za", name = "Z to A" } }
+P.TAB_FOCUS = { "games", "games", "recomps", "installed", "hidden" } -- the widget each tab focuses
+-- recomps (mods/recomp/): new games / apps built from other games, the RECOMPS tab
+P.recomps = {}         -- catalog recomps, sorted by name (also in mods_by; never in a game's mods)
+P.all_games = {}       -- catalog key (lower case) -> game, also those loading_done leaves out (no mods)
+P.recomp_game = nil    -- the RECOMPS tab's game filter: a game key (nil = all)
+P.recomp_query = ""
+P.tags = {}            -- recomp key -> the latest release tag of its github= repo (false = asking / unknown)
+P.BIG_ZIP = 200 * 1024 * 1024 -- bigger .zip downloads unpack with Windows' tar.exe, in the background
+-- Soft mods and recomps live in APP/mods (soft_dir), apart from the game.
+function P.is_soft(m) return m.type == "soft" or m.type == "recomp" end
 
 local has_library = Library_Games ~= nil
 
@@ -124,6 +141,7 @@ local function url_encode(s)
 end
 
 local function raw_url(src, path)
+	if src.dir then return src.dir .. "/" .. path end -- a local source: the file itself
 	return string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", src.owner, src.repo, src.branch, url_encode(path))
 end
 
@@ -139,6 +157,12 @@ local function platform_name(p) return PLATFORMS[p] or p:upper() end
 local function parse_source(line)
 	line = line:gsub("#.*$", ""):match("^%s*(.-)%s*$")
 	if line == "" then return nil end
+	-- a folder on this PC (a repo's checkout: D:\Github\SaberLauncherPlugins), read from disk, to try a
+	-- catalog before pushing it
+	if line:match("^%a:[/\\]") or line:match("^[/\\][/\\]") then
+		local dir = line:gsub("\\", "/"):gsub("/+$", "")
+		return { dir = dir, id = dir, branch = "local" }
+	end
 	local branch = line:match("@([%w%-%._/]+)$")
 	line = line:gsub("@[%w%-%._/]+$", "")
 	line = line:gsub("^https?://github%.com/", ""):gsub("%.git$", ""):gsub("/+$", "")
@@ -332,9 +356,9 @@ local function pump_tasks()
 end
 
 -- ---------------------------------------------------------------------------
--- registry: key \t sig \t type \t target \t copy \t game title \t mod name \t made_game_dir
+-- registry: key \t sig \t type \t target \t copy \t game title \t mod name \t made_game_dir \t release tag
 
-local REG_FIELDS = { "sig", "type", "target", "copy", "title", "name", "made_dir" }
+local REG_FIELDS = { "sig", "type", "target", "copy", "title", "name", "made_dir", "tag" }
 
 local function load_registry()
 	registry = {}
@@ -481,8 +505,9 @@ local function matches(g, e)
 	elseif e.platform ~= g.platform then
 		return false
 	end
-	local keys = { e.serial, e.file, e.crc, e.title, K.base_of(e.root or "") } -- may hold nils: no ipairs
-	for i = 1, 5 do
+	-- e.exe: a PC game's exe file name ("swkotor2.exe"), matched with and without ".exe"
+	local keys = { e.serial, e.file, e.crc, e.title, K.base_of(e.root or ""), e.exe, e.exe and K.stem_of(e.exe) }
+	for i = 1, 7 do -- (may hold nils: no ipairs)
 		local v = keys[i]
 		if v and v ~= "" and g.ids[v:lower()] then return true end
 	end
@@ -540,7 +565,7 @@ local function status(m)
 	if m.src then -- a site mod: installed = installed by ModHack (it picks a free folder name)
 		if not r then return "available" end
 		if m.type == "soft" and not Exists(soft_dir(m)) then return "available" end
-	elseif m.type == "soft" then
+	elseif P.is_soft(m) then
 		local here = Exists(soft_dir(m))
 		if here and not r then return "local" end
 		if not here then return "available" end
@@ -548,6 +573,8 @@ local function status(m)
 		return "available"
 	end
 	if m.sig ~= "" and r.sig ~= m.sig then return "update" end
+	-- a recomp's repo has a newer release than the one installed (P.check_tag)
+	if m.github and (r.tag or "") ~= "" and P.tags[m.key] and P.tags[m.key] ~= r.tag then return "update" end
 	return "installed"
 end
 
@@ -556,7 +583,7 @@ local function badge(m)
 	if st == "update" then return "Update" end
 	if st == "installed" then return "Installed" end
 	if st == "local" then return "On this PC" end
-	return m.type == "hard" and "HARD" or "SOFT"
+	return m.type == "hard" and "HARD" or m.type == "recomp" and "RECOMP" or "SOFT"
 end
 
 -- ---------------------------------------------------------------------------
@@ -632,7 +659,9 @@ local loading_done
 
 -- Mod metadata comes from mod.ini and / or fields of the table install.lua returns (so a mod can be
 -- just an install.lua); mod.ini wins. Kept as two layers since they arrive in any order.
-local MOD_FIELDS = { "name", "author", "version", "description", "url", "file", "homepage", "crc", "size", "image" }
+-- (recomps: requires = the other games it needs, github = owner/repo, asset = a pattern for its release file)
+local MOD_FIELDS = { "name", "author", "version", "description", "url", "file", "homepage", "crc", "size", "image",
+	"requires", "github", "asset" }
 
 local function apply_mod_meta(m)
 	local ini, script = m.meta.ini, m.meta.script
@@ -644,6 +673,7 @@ local function apply_mod_meta(m)
 	m.url, m.file, m.homepage = get("url"), get("file"), get("homepage")
 	m.crc = get("crc") and get("crc"):lower():gsub("^0x", "") or nil
 	m.dl_size = tonumber(get("size"))
+	m.requires, m.github, m.asset = get("requires"), get("github"), get("asset")
 	local image = get("image")
 	if image and image:match("^https?://") then m.art = image else m.art = m.repo_art end
 end
@@ -727,6 +757,7 @@ end
 
 -- A small catalog file, cached by its blob sha (a changed file has a new sha).
 local function fetch_meta(src, f, target, kind)
+	if src.dir then return use_meta(target, K.read(src.dir .. "/" .. f.path) or "", kind) end
 	local cache = CACHE .. "/meta/" .. safe(f.sha) .. ".txt"
 	local text = K.read(cache)
 	if text then return use_meta(target, text, kind) end
@@ -904,6 +935,10 @@ function loading_done()
 	if pending > 0 then return end
 	attach_sites()
 	attach_library_sites()
+	-- every game, for the recomps' base / required games (some have nothing else to show)
+	P.all_games = {}
+	for _, g in ipairs(games) do P.all_games[g.key:lower()] = g end
+	table.sort(P.recomps, function(a, b) return a.name:lower() < b.name:lower() end)
 	-- Games/ also holds games that only have Saber data (a preconfig.lua...): nothing to show here
 	local kept = {}
 	for _, g in ipairs(games) do
@@ -957,7 +992,7 @@ local function read_tree(src, tree)
 				if not rest:find("/") then
 					f.rel = rest
 					g.files[#g.files + 1] = f
-				elseif (kind == "soft" or kind == "hard") and not mfolder:match("^[_%.]") then
+				elseif (kind == "soft" or kind == "hard" or kind == "recomp") and not mfolder:match("^[_%.]") then
 					f.rel = rel
 					local mk = kind .. "/" .. mfolder
 					g.mods[mk] = g.mods[mk] or { type = kind, folder = mfolder, files = {} }
@@ -1007,7 +1042,7 @@ local function read_tree(src, tree)
 				table.sort(shas)
 				m.sig = table.concat(shas, ";")
 				mods_by[key] = m
-				g.mods[#g.mods + 1] = m
+				if m.type == "recomp" then P.recomps[#P.recomps + 1] = m else g.mods[#g.mods + 1] = m end
 			end
 		end
 	end
@@ -1015,6 +1050,21 @@ end
 
 local function fetch_source(src)
 	pending = pending + 1
+	if src.dir then -- a local source: its tree from disk (a file's "sha": its size, + CRC32 for small ones)
+		local tree = {}
+		for _, root in ipairs({ ROOT, LEGACY_ROOT }) do
+			local base = src.dir .. "/" .. root
+			for _, rel in ipairs(K.is_dir(base) and K.walk(base) or {}) do
+				local size = K.size(base .. rel) or 0
+				local sha = "local" .. size
+				if size < 262144 then sha = sha .. "_" .. K.crc_hex(K.crc32(K.read(base .. rel) or "")) end
+				tree[#tree + 1] = { type = "blob", path = root .. rel, size = size, sha = sha }
+			end
+		end
+		if #tree == 0 then message = "Nothing to read in " .. src.dir .. " (no Games folder)." end
+		read_tree(src, tree)
+		return loading_done()
+	end
 	local cache = CACHE .. "/" .. safe(src.id .. "@" .. src.branch) .. ".json"
 	local url = string.format("https://api.github.com/repos/%s/%s/git/trees/%s?recursive=1", src.owner, src.repo, src.branch)
 	local function use(body, from_cache)
@@ -1044,6 +1094,7 @@ local function refresh()
 	if state == "loading" then return end
 	games, mods_by, message, game_page, mod_page = {}, {}, nil, nil, nil
 	browse, site_mods = nil, {}
+	P.recomps, P.all_games, P.tags = {}, {}, {}
 	state = "loading"
 	pending = pending + 1 -- held until every source has been started
 	for _, src in ipairs(load_sources()) do fetch_source(src) end
@@ -1237,6 +1288,13 @@ local function unpack(archive, dest)
 	end
 	Make_Dir(dest)
 	if ext == "zip" then
+		-- a big one with Windows' tar.exe, in the background (Unzip holds the frame until it's done)
+		local tar = (os.getenv("SystemRoot") or "C:\\Windows") .. "\\System32\\tar.exe"
+		if Run and (K.size(archive) or 0) > P.BIG_ZIP and Exists(tar) then
+			local code = run_wait(tar, '-xf "' .. win_path(archive) .. '" -C "' .. win_path(dest) .. '"')
+			if code == 0 then return true end
+			saber.log("ModHack: tar.exe couldn't unpack " .. K.base_of(archive) .. " (exit " .. code .. "), trying Unzip")
+		end
 		local ok, err = Unzip(archive, dest)
 		if not ok then error("Couldn't unpack " .. K.base_of(archive) .. ": " .. tostring(err), 0) end
 		return true
@@ -1301,6 +1359,60 @@ local function site_mod_files(m, dir)
 	end
 end
 
+-- A GitHub release's asset whose name matches a Lua pattern (in a coroutine, waits): {url, name, size, tag},
+-- or nil, err (doesn't raise, so a script can fall back to a pinned URL). tag = nil: the latest release, else
+-- (repos that only make pre-releases) the newest release that has such a file.
+function P.github_release(repo, pattern, tag)
+	local base = "https://api.github.com/repos/" .. repo .. "/releases"
+	local function pick(rel)
+		if type(rel) ~= "table" or type(rel.assets) ~= "table" or rel.draft then return nil end
+		for _, a in ipairs(rel.assets) do
+			if type(a.name) == "string" and (a.name:match(pattern) or a.name:lower():match(pattern)) then
+				return { url = a.browser_download_url, name = a.name, size = a.size, tag = rel.tag_name }
+			end
+		end
+	end
+	local ok, rel = pcall(web_json, base .. (tag and ("/tags/" .. tag) or "/latest"))
+	local found = ok and pick(rel) or nil
+	if found then return found end
+	if tag then
+		return nil, ok and ("release " .. tag .. " of " .. repo .. " has no file matching " .. pattern) or tostring(rel)
+	end
+	local ok2, list = pcall(web_json, base .. "?per_page=10")
+	if not ok2 then return nil, tostring(list) end
+	for _, r in ipairs(type(list) == "table" and list or {}) do
+		found = pick(r)
+		if found then return found end
+	end
+	return nil, "no release of " .. repo .. " has a file matching " .. pattern
+end
+
+-- A recomp's package into its folder (in the install coroutine), past the one folder a download often
+-- wraps everything in: its files replace the old ones (moved, copied if they can't be), its folders merge
+-- with the old ones, and what it doesn't ship (saves, a paths.txt, mods the player added) stays.
+function P.place(from, to, inner)
+	local dirs, files = List_Dirs(from) or {}, List_Dir(from) or {}
+	if not inner and #dirs == 1 and #files == 0 then return P.place(from .. "/" .. dirs[1], to, true) end
+	Make_Dir(to)
+	for _, name in ipairs(files) do
+		local src, dst = from .. "/" .. name, to .. "/" .. name
+		if Exists(dst) then
+			local ok, err = os.remove(dst)
+			if not ok then error("Couldn't replace " .. dst .. " (is it running?): " .. tostring(err)) end
+		end
+		if not os.rename(src, dst) then
+			local ok, err = K.copy_file(src, dst)
+			if not ok then error("Couldn't copy " .. name .. ": " .. tostring(err)) end
+		end
+		K.step()
+	end
+	for _, name in ipairs(dirs) do
+		local src, dst = from .. "/" .. name, to .. "/" .. name
+		if Exists(dst) or not os.rename(src, dst) then P.place(src, dst, true) end
+		K.step()
+	end
+end
+
 -- The table install.lua gets (MODS.md documents it).
 local function make_ctx(m, stage, target, extra)
 	local ctx = {
@@ -1309,7 +1421,7 @@ local function make_ctx(m, stage, target, extra)
 		files = stage .. "/files",
 		download = extra.download,
 		game = target,
-		mod_dir = m.type == "soft" and soft_dir(m) or nil,
+		mod_dir = P.is_soft(m) and soft_dir(m) or nil,
 		is_copy = extra.is_copy or false,
 		backups = {},
 	}
@@ -1375,20 +1487,8 @@ local function make_ctx(m, stage, target, extra)
 	ctx.get = web_get
 	-- ctx.get + Json_Decode.
 	ctx.json = web_json
-	-- A GitHub release's asset whose name matches a Lua pattern: {url, name, size, tag}, or nil, err
-	-- (doesn't raise, so a script can fall back to a pinned URL). tag = nil: the latest release.
-	ctx.github_release = function(repo, pattern, tag)
-		local api = "https://api.github.com/repos/" .. repo .. "/releases/" .. (tag and ("tags/" .. tag) or "latest")
-		local ok, rel = pcall(ctx.json, api)
-		if not ok then return nil, tostring(rel) end
-		if type(rel) ~= "table" or type(rel.assets) ~= "table" then return nil, "no release on " .. repo end
-		for _, a in ipairs(rel.assets) do
-			if type(a.name) == "string" and (a.name:match(pattern) or a.name:lower():match(pattern)) then
-				return { url = a.browser_download_url, name = a.name, size = a.size, tag = rel.tag_name }
-			end
-		end
-		return nil, "release " .. tostring(rel.tag_name) .. " of " .. repo .. " has no file matching " .. pattern
-	end
+	-- A GitHub release's asset whose name matches a Lua pattern: {url, name, size, tag}, or nil, err.
+	ctx.github_release = P.github_release
 	ctx.rom_crc = K.rom_crc
 	ctx.crc_hex = K.crc_hex
 	ctx.patches = function(dir)
@@ -1463,7 +1563,7 @@ local function install_job(m, target, plan)
 		job.phase, job.frac = "Downloading the mod...", 0
 		local list = {}
 		for _, f in ipairs(m.files) do list[#list + 1] = { src = m.source, path = f.path, to = stage .. "/repo/" .. f.rel } end
-		if m.type == "soft" then
+		if P.is_soft(m) then
 			for _, f in ipairs(m.game.files) do
 				local lower = f.rel:lower()
 				if lower == "gameids.txt" or lower == "presets.ini" then
@@ -1478,18 +1578,34 @@ local function install_job(m, target, plan)
 				local f = list[nexti]
 				nexti, inflight = nexti + 1, inflight + 1
 				Make_Dir(K.dir_of(f.to))
-				Http_Download(raw_url(f.src, f.path), f.to, function(dl_ok)
+				if f.src.dir then -- a local source: copied
 					inflight, left = inflight - 1, left - 1
-					if not dl_ok then failed = failed + 1 end
-				end)
+					if not K.copy_file(raw_url(f.src, f.path), f.to) then failed = failed + 1 end
+				else
+					Http_Download(raw_url(f.src, f.path), f.to, function(dl_ok)
+						inflight, left = inflight - 1, left - 1
+						if not dl_ok then failed = failed + 1 end
+					end)
+				end
 			end
 			job.frac = (#list - left) / math.max(1, #list)
 			coroutine.yield()
 		end
 		if failed > 0 then error(failed .. " file(s) of the mod couldn't be downloaded") end
 
-		-- 2. the external download
-		local download
+		-- 2. the external download (a recomp's: its repo's latest release, else its url)
+		local download, tag
+		if m.github and m.asset then
+			job.phase, job.frac = "Asking GitHub for the latest release...", -1
+			local a, a_err = P.github_release(m.github, m.asset)
+			if a then
+				m.url, m.file, tag = a.url, a.name, a.tag
+				m.dl_size = tonumber(a.size) or m.dl_size
+				P.tags[m.key] = a.tag
+			elseif not m.url or m.url == "" then
+				error(a_err)
+			end
+		end
 		if m.url and m.url ~= "" then
 			local name = K.clean_name(m.file or m.url:gsub("[?#].*$", ""):match("([^/]+)$") or "download")
 			download = stage .. "/dl/" .. (name ~= "" and name or "download")
@@ -1538,12 +1654,19 @@ local function install_job(m, target, plan)
 		local script = load_script(stage .. "/repo/install.lua") or m.installer -- a site mod's: installers.lua
 		local ctx = make_ctx(m, stage, target, { download = download, is_copy = made_copy ~= nil })
 		local made_dir = false
-		if m.type == "soft" then
+		if P.is_soft(m) then
 			job.phase, job.frac = "Installing...", -1
 			local gdir = K.dir_of(ctx.mod_dir)
 			made_dir = not Exists(gdir)
-			-- a reinstall replaces the folder, so files dropped upstream don't linger
-			if registry[m.key] then K.remove(ctx.mod_dir) end
+			-- a reinstall replaces the folder, so files dropped upstream don't linger; a recomp's folder
+			-- keeps what its package doesn't ship (saves, settings, data): the package goes in first, then
+			-- the catalog's files (mod.ini, app.lua...) over it, then its install.lua for anything else
+			if registry[m.key] and m.type == "soft" then K.remove(ctx.mod_dir) end
+			if m.type == "recomp" and download then
+				job.phase = "Moving the files in..."
+				P.place(ctx.files, ctx.mod_dir)
+				job.phase = "Installing..."
+			end
 			for _, f in ipairs(m.files) do
 				if not HIDDEN_FILES[f.rel:lower()] then
 					local c_ok, c_err = K.copy_file(stage .. "/repo/" .. f.rel, ctx.mod_dir .. "/" .. f.rel)
@@ -1555,6 +1678,8 @@ local function install_job(m, target, plan)
 				local from = stage .. "/game/" .. name
 				if Exists(from) and not Exists(gdir .. "/" .. name) then K.copy_file(from, gdir .. "/" .. name) end
 			end
+			-- the release it came with, for Saber's Mods menu
+			if tag and Exists(ctx.mod_dir .. "/mod.ini") then K.ini_set(ctx.mod_dir .. "/mod.ini", "version", (tag:gsub("^[vV]", ""))) end
 			if not Exists(gdir .. "/gameids.txt") then
 				local ids = {}
 				for id in pairs(m.game.ids) do ids[#ids + 1] = id end
@@ -1563,7 +1688,7 @@ local function install_job(m, target, plan)
 			end
 			if script and script.install then
 				script.install(ctx)
-			elseif download then
+			elseif download and m.type == "soft" then
 				K.copy(ctx.files, ctx.mod_dir)
 			end
 			if m.src then site_mod_files(m, ctx.mod_dir) end
@@ -1578,9 +1703,10 @@ local function install_job(m, target, plan)
 		local old = registry[m.key]
 		registry[m.key] = {
 			sig = m.sig, type = m.type, copy = made_copy and "1" or "",
-			target = m.type == "soft" and ctx.mod_dir or (target and target.root or ""),
+			target = P.is_soft(m) and ctx.mod_dir or (target and target.root or ""),
 			title = target and target.title or m.game.name, name = m.name,
 			made_dir = (made_dir or (old and old.made_dir == "1")) and "1" or "",
+			tag = tag or "",
 		}
 		save_registry()
 		saber.log("ModHack: installed " .. m.key .. (target and (" on " .. target.root) or ""))
@@ -1606,6 +1732,8 @@ local function install_job(m, target, plan)
 	Play_Sfx("start")
 	if made_copy then
 		say(m.name .. " installed on the copy \"" .. made_copy.title .. "\" (GAMES tab).")
+	elseif m.type == "recomp" then
+		say(m.name .. " installed. Play " .. m.game.name .. " to start it (its Mods menu switches back).")
 	elseif m.type == "soft" then
 		say(m.name .. " installed. Turn it on / off from the game's Mods menu.")
 	else
@@ -1623,7 +1751,7 @@ local function remove_job(m, how)
 		target = target or (r and r.target ~= "" and { root = r.target, title = r.title }) or nil
 		local ctx = make_ctx(m, STAGE .. "/" .. safe(m.key), target, {})
 		if script and script.uninstall then script.uninstall(ctx) end
-		if m.type == "soft" then
+		if P.is_soft(m) then
 			local rm_ok, rm_err = K.remove(soft_dir(m))
 			if not rm_ok then error(rm_err) end
 			local gdir = K.dir_of(soft_dir(m))
@@ -1746,8 +1874,8 @@ local function install(m)
 		return
 	end
 	if m.src then return install_site(m) end
-	if status(m) == "local" then return end
-	if m.type == "soft" then return start_job(m, install_job, nil, nil) end
+	if status(m) == "local" and m.type ~= "recomp" then return end -- a recomp installs over it, keeping its files
+	if P.is_soft(m) then return start_job(m, install_job, nil, nil) end
 	install_to_library(m)
 end
 
@@ -1755,8 +1883,12 @@ local function remove(m)
 	if busy() then return end
 	local r = registry[m.key]
 	if not r then return end
-	if m.type == "soft" then
-		Dialog_Info("Remove " .. m.name .. "?", { "Remove", "Cancel" }, function(i)
+	if P.is_soft(m) then
+		local text = "Remove " .. m.name .. "?"
+		if m.type == "recomp" then
+			text = text .. "\n\nIts whole folder goes, with any saves or settings it keeps there:\n" .. win_path(soft_dir(m))
+		end
+		Dialog_Info(text, { "Remove", "Cancel" }, function(i)
 			if i == 1 and not busy() then start_job(m, remove_job, "soft") end
 		end)
 		return
@@ -2095,13 +2227,13 @@ local function go_back()
 	if mod_page then
 		mod_page = nil
 		if browse then want_focus = "b_grid"
-		else want_focus = game_page and ("mods_" .. game_page.key) or ({ "games", "games", "installed", "hidden" })[tab] end
+		else want_focus = game_page and ("mods_" .. game_page.key) or P.TAB_FOCUS[tab] end
 	elseif browse then
 		want_focus = "site_" .. browse.src_i
 		browse = nil
 	elseif game_page then
 		game_page = nil
-		want_focus = ({ "games", "games", "installed", "hidden" })[tab]
+		want_focus = P.TAB_FOCUS[tab]
 	else
 		Channel_Close()
 	end
@@ -2237,6 +2369,7 @@ end
 
 local function type_chip(m)
 	if m.type == "hard" then return { "HARD MOD", "warn" } end
+	if m.type == "recomp" then return { "RECOMP", "accent" } end
 	return { "SOFT MOD", "accent" }
 end
 
@@ -2360,8 +2493,7 @@ local function side_row(rr, st, text, count, on, depth, icon)
 	if active then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2, 10) end
 end
 
-local TABS = { "MY GAMES", "ALL GAMES", "INSTALLED", "HIDDEN" }
-local TAB_FOCUS = { "games", "games", "installed", "hidden" }
+local TABS = { "MY GAMES", "ALL GAMES", "RECOMPS", "INSTALLED", "HIDDEN" }
 
 local function header(r)
 	local logo, rest = Gui_Cut(r, "left", 260, 20)
@@ -2372,7 +2504,7 @@ local function header(r)
 	if changed then
 		tab, game_page, mod_page, browse = sel, nil, nil, nil
 		if pick then close_picker() end
-		want_focus = TAB_FOCUS[tab]
+		want_focus = P.TAB_FOCUS[tab]
 	end
 	local n = 0
 	for _ in pairs(registry) do n = n + 1 end
@@ -2560,7 +2692,7 @@ local function installed_page(body)
 		local m = it.m
 		return {
 			title = m and m.name or it.r.name, image = m and (m.art or m.game.art) or nil,
-			sub = (it.r.copy == "1" and "on the copy " or "on ") .. it.r.title .. "  ·  " .. (it.r.type == "hard" and "Hard" or "Soft"),
+			sub = (it.r.copy == "1" and "on the copy " or "on ") .. it.r.title .. "  ·  " .. (it.r.type == "hard" and "Hard" or it.r.type == "recomp" and "Recomp" or "Soft"),
 			badge = m and status(m) == "update" and "Update" or nil,
 		}
 	end)
@@ -2609,9 +2741,207 @@ local function hidden_page(body)
 	end
 end
 
+-- ---------------------------------------------------------------------------
+-- recomps (RECOMPS tab): new games / apps built from other games, listed by the games they use
+
+-- The games a recomp is built from: its base game first, then mod.ini requires= (catalog keys, as
+-- "pc/sw - jedi academy", or game names; anything else, "Movie Duels", is kept as written).
+-- -> { {name, game (nil for a plain name)} ... }; cached once the catalog is in.
+function P.recomp_uses(m)
+	if m.uses then return m.uses end
+	local out = { { name = m.game.name, game = m.game } }
+	for item in (m.requires or ""):gmatch("[^,]+") do
+		item = item:match("^%s*(.-)%s*$")
+		if item ~= "" then
+			local g = P.all_games[item:lower()]
+			if not g then
+				local want = P.title_words(item)
+				for _, have in pairs(P.all_games) do
+					if P.title_words(have.name) == want then g = have break end
+				end
+			end
+			out[#out + 1] = { name = g and g.name or item, game = g }
+		end
+	end
+	if state == "ready" then m.uses = out end
+	return out
+end
+
+function P.uses_text(m)
+	local names = {}
+	for _, u in ipairs(P.recomp_uses(m)) do names[#names + 1] = u.name end
+	return table.concat(names, " + ")
+end
+
+-- The catalog games a recomp uses that aren't in the library or on a drive (plain names can't be told).
+function P.recomp_missing(m)
+	local out = {}
+	for _, u in ipairs(P.recomp_uses(m)) do
+		if u.game and #owned(u.game) == 0 then out[#out + 1] = u.name end
+	end
+	return out
+end
+
+-- The recomps that use game g.
+function P.recomps_for(g)
+	local out = {}
+	for _, m in ipairs(P.recomps) do
+		for _, u in ipairs(P.recomp_uses(m)) do
+			if u.game == g then out[#out + 1] = m break end
+		end
+	end
+	return out
+end
+
+-- Asks a recomp's github= repo for its latest release, once a session (status: "update" when it's newer
+-- than the installed one; mod page: Release; its download size when mod.ini has none).
+function P.check_tag(m)
+	if not m.github or not m.asset or P.tags[m.key] ~= nil or not Online() then return end
+	P.tags[m.key] = false
+	spawn(function() return P.github_release(m.github, m.asset) end, function(ok, a)
+		P.tags[m.key] = ok and type(a) == "table" and a.tag or false
+		if P.tags[m.key] and not m.dl_size then m.dl_size = tonumber(a.size) end
+	end)
+end
+
+-- The left column: every catalog game the recomps use, with how many use it.
+function P.recomp_rows(list)
+	local by, order = {}, {}
+	for _, m in ipairs(list) do
+		for _, u in ipairs(P.recomp_uses(m)) do
+			if u.game then
+				local row = by[u.game.key]
+				if not row then
+					row = { text = u.name, id = u.game.key, count = 0, icon = u.game.platform }
+					by[u.game.key] = row
+					order[#order + 1] = row
+				end
+				row.count = row.count + 1
+			end
+		end
+	end
+	table.sort(order, function(a, b) return a.text:lower() < b.text:lower() end)
+	if P.recomp_game and not by[P.recomp_game] and state == "ready" then P.recomp_game = nil end
+	local rows = { { text = "All recomps", count = #list, icon = "all", on = P.recomp_game == nil } }
+	for _, row in ipairs(order) do
+		row.on = P.recomp_game == row.id
+		rows[#rows + 1] = row
+	end
+	return rows
+end
+
+-- A row of the RECOMPS tab's game column: like side_row, but a long name wraps onto a second line.
+function P.recomp_side_row(rr, st, row, icons)
+	local active = st.selected and st.focused
+	if active then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Mix("panel", "accent", 0.3), 10)
+	elseif st.hovered then Draw_Rect(rr.x, rr.y, rr.w, rr.h, Gui_Alpha("text", 14), 10) end
+	local x = rr.x + 20
+	if row.on then Draw_Rect(x - 16, rr.y + 14, 4, rr.h - 28, "accent", 2) end
+	if icons and Draw_Platform_Icon then
+		local s = math.floor(50 * 0.62)
+		local iy = rr.y + math.floor((rr.h - s) / 2)
+		if row.icon == "all" then all_tile(x, iy, s) else Draw_Platform_Icon(row.icon, x, iy, s) end
+		x = x + math.floor(s * 1.6) + 10
+	end
+	local w = rr.x + rr.w - x - 50
+	local color = row.on and "text" or "muted"
+	local lines = Text_Wrap(row.text, 17, w) or {}
+	if #lines <= 1 then
+		Draw_Text_Fit(row.text, x, rr.y + (rr.h - 17) / 2, w, 17, color)
+	else
+		Draw_Text_Fit(lines[1], x, rr.y + 10, w, 17, color)
+		Draw_Text_Fit(table.concat(lines, " ", 2), x, rr.y + 34, w, 17, color)
+	end
+	Draw_Text(tostring(row.count), rr.x + rr.w - 16, rr.y + (rr.h - 15) / 2, 15, "muted", "right")
+	if active then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2, 10) end
+end
+
+function P.recomps_page(body)
+	local all = {}
+	for _, m in ipairs(P.recomps) do
+		if not is_hidden(m.key) and nsfw_ok(m.nsfw) then all[#all + 1] = m end
+	end
+	local rows = P.recomp_rows(all)
+	-- platform icons only when they tell the games apart (game names are long: the room goes to them)
+	local plats, n_plats = {}, 0
+	for i = 2, #rows do
+		if not plats[rows[i].icon] then plats[rows[i].icon], n_plats = true, n_plats + 1 end
+	end
+	local side, main = Gui_Cut(body, "left", 380, 24)
+	Gui_Panel(side, { color = Gui_Alpha("panel", 190) })
+	Gui_Group("recomp_games", { trap = "y" })
+	local sp = Gui_List("recomp_games", Gui_Inset(side, 10), #rows, 64, function(i, rr, st)
+		P.recomp_side_row(rr, st, rows[i], n_plats > 1)
+	end)
+	Gui_Group_End()
+	if sp then P.recomp_game = rows[sp].id end
+
+	local bar, rest = Gui_Cut(main, "top", 54, 14)
+	local ref_r, search_r = Gui_Cut(bar, "right", 220, 12)
+	P.recomp_query = Gui_TextInput("recomp_search", search_r, P.recomp_query, "Search recomps and the games they use")
+	if Gui_Button("recomp_refresh", ref_r, state == "loading" and "Refreshing..." or "Refresh catalog", { disabled = state == "loading" }) then
+		refresh_library()
+		refresh()
+	end
+	-- the game filter, then the search: the recomp's name, author, or a game it uses
+	local q = P.recomp_query:lower()
+	local list = {}
+	for _, m in ipairs(all) do
+		local keep = P.recomp_game == nil
+		local words = { m.name, m.author }
+		for _, u in ipairs(P.recomp_uses(m)) do
+			if u.game and u.game.key == P.recomp_game then keep = true end
+			words[#words + 1] = u.name
+		end
+		if keep and q ~= "" then
+			keep = false
+			for _, w in ipairs(words) do
+				if w:lower():find(q, 1, true) then keep = true break end
+			end
+		end
+		if keep then list[#list + 1] = m end
+	end
+	local line
+	line, rest = Gui_Cut(rest, "top", 22, 12)
+	if message then
+		Draw_Text_Fit(message, line.x, line.y, line.w, 16, "warn")
+	else
+		Draw_Text_Fit(#list .. (#list == 1 and " recomp" or " recomps") .. ": new games and apps built from the games you own",
+			line.x, line.y, line.w, 16, "muted")
+	end
+
+	if #list == 0 then
+		if state == "loading" then
+			Gui_Progress(Gui_Center(rest, 420, 40), -1, "Loading the catalog...")
+		elseif #all == 0 then
+			empty_card(rest, "No recomps yet", "Recomps are new games and apps built from a game you own: recompilations, " ..
+				"ports, engine mixes. None of ModHack's sources has one yet.")
+		else
+			empty_card(rest, "No recomps here", q ~= "" and ("Nothing matches \"" .. P.recomp_query .. "\".") or "None use this game.")
+		end
+		return
+	end
+	local cols = math.max(2, math.floor(rest.w / 330))
+	local picked = Gui_Grid("recomps", rest, #list, { cols = cols, cell_h = tile_h(rest.w, cols, 18), gap = 18 }, function(i)
+		local m = list[i]
+		if registry[m.key] then P.check_tag(m) end
+		local t = { title = m.name, image = m.art or P.game_art(m.game), sub = "from " .. P.uses_text(m) }
+		local st = status(m)
+		local miss = P.recomp_missing(m)
+		if st == "update" then t.badge = "Update"
+		elseif st == "installed" then t.badge = "Installed"
+		elseif st == "local" then t.badge = "On this PC"
+		elseif st == "busy" then t.badge = "Working..."
+		elseif miss[1] then t.badge = "Needs " .. miss[1] end
+		return t
+	end)
+	if picked then open_mod(list[picked]) end
+end
+
 local function list_page(body)
-	if tab == 3 then return installed_page(body) end
-	if tab == 4 then return hidden_page(body) end
+	if tab == 3 then return P.recomps_page(body) end
+	if tab == 4 then return installed_page(body) end
+	if tab == 5 then return hidden_page(body) end
 	local rows = platform_rows(tab_games())
 	local still = platform == nil
 	for _, row in ipairs(rows) do if row.id == platform then still = true end end
@@ -2735,11 +3065,19 @@ local function game_view(body)
 		col:skip(8)
 	end
 	-- mod sites (sites/*.lua) that cover this game
+	-- and the recomps built from it (RECOMPS tab, filtered to this game)
 	local srcs = g.sites or {}
-	if #srcs > 0 then
-		local cells = Gui_Split(col:next(64), "h", math.max(2, #srcs), 12)
+	local recs = P.recomps_for(g)
+	local nb = #srcs + (#recs > 0 and 1 or 0)
+	if nb > 0 then
+		local cells = Gui_Split(col:next(64), "h", math.max(2, nb), 12)
 		for i, src in ipairs(srcs) do
 			if cells[i] and accent_button("site_" .. i, cells[i], "Browse " .. src.site.name, { size = 20 }) then open_browse(g, i) end
+		end
+		if #recs > 0 and Gui_Button("game_recomps", cells[#srcs + 1], #recs .. (#recs == 1 and " recomp" or " recomps") ..
+			" built from it", { size = 20 }) then
+			tab, game_page, P.recomp_game, P.recomp_query = 3, nil, g.key, ""
+			want_focus = "recomps"
 		end
 		col:skip(10)
 	end
@@ -3011,6 +3349,9 @@ local function mod_view(body)
 	local m = mod_page
 	local st = status(m)
 	local r = registry[m.key]
+	local recomp = m.type == "recomp"
+	local miss = recomp and P.recomp_missing(m) or {}
+	if recomp then P.check_tag(m) end
 	local side, main = Gui_Cut(body, "right", math.floor(body.w * 0.40), 36)
 
 	-- right: the mod's picture (whole, letterboxed), its screenshots below it, then facts
@@ -3053,29 +3394,39 @@ local function mod_view(body)
 	local check = m.src and m.checks[m.downloads[1] or false] or nil
 	local contents = nil
 	if check then contents = check.text elseif check == false then contents = "Checking..." end
+	local latest = recomp and P.tags[m.key] or nil
+	if latest and r and (r.tag or "") ~= "" and r.tag ~= latest then latest = latest .. "  (you have " .. r.tag .. ")" end
+	-- a recomp: the games it's built from, one a row (a missing one says so)
+	local uses = {}
+	for i, u in ipairs(recomp and P.recomp_uses(m) or {}) do
+		local gone = u.game and #owned(u.game) == 0
+		uses[i] = { i == 1 and "Built from" or (i == 2 and "Needs" or ""), u.name .. (gone and "  (not in your library)" or "") }
+	end
 	facts(rest, fact_rows({
-		{ "Game", m.game.name },
-		{ "Type", m.type == "hard" and "Hard mod: changes the game" or "Soft mod: loads on top" },
+		{ "Game", not recomp and m.game.name or nil }, uses[1], uses[2], uses[3], uses[4],
+		{ "Type", m.type == "hard" and "Hard mod: changes the game" or recomp and "Recomp: a game of its own" or "Soft mod: loads on top" },
 		{ "Author", m.author },
-		{ "Version", m.version },
+		{ "Version", not latest and m.version or nil },
+		{ "Release", latest },
 		{ "Category", m.category },
 		{ "Download", human_size(size) and (human_size(size) .. (m.src and #m.downloads > 1 and ("  (" .. #m.downloads .. " files)") or "")) },
 		{ "Contents", contents },
 		{ "From", from },
 		{ "Installed on", r and m.type == "hard" and r.title ~= "" and ((r.copy == "1" and "the copy " or "") .. r.title) or nil },
-	}, 9))
+	}, 14))
 
 	-- left: title, actions, about
 	local over = m.game.name:upper() .. "  ·  " .. platform_name(m.game.platform):upper()
 	if m.src then over = m.src.site.name:upper() .. "  ·  " .. m.game.name:upper() end
 	local col = page_head(main, over, m.name,
 		{ type_chip(m), status_chip(m), check and not check.ok and { "MAY NEED MANUAL INSTALL", "warn" } or nil,
+			miss[1] and { "NEEDS " .. miss[1]:upper(), "warn" } or nil,
 			m.nsfw and { "ADULT ONLY", "warn" } or nil, is_hidden(m.key) and { "HIDDEN", "muted" } or nil })
 	local act = col:next(62)
 	if st == "busy" then
 		Gui_Panel(act, { color = Gui_Alpha("panel", 220) })
 		Gui_Progress(Gui_Inset(act, 20, 10), job.frac or -1, job.phase or "Working...")
-	elseif st == "local" then
+	elseif st == "local" and not recomp then
 		Gui_Label(act, "A mod with this folder name is already in Saber's mods folder (not installed by ModHack), so ModHack leaves it alone.",
 			{ size = 16, color = "muted", wrap = true })
 	else
@@ -3083,6 +3434,7 @@ local function mod_view(body)
 		local label = (hard and "Install to Game..." or "Install")
 		if st == "update" then label = hard and "Update..." or "Update" end
 		if st == "installed" then label = hard and "Reinstall..." or "Reinstall" end
+		if st == "local" then label = "Install over it" end -- a recomp: keeps the folder's saves / data
 		if m.src and #m.downloads > 1 and not hard then label = label .. "..." end
 		if m.src and m.details == "loading" then label = "Loading..." end
 		local can_remove = st == "installed" or st == "update"
@@ -3108,6 +3460,10 @@ local function mod_view(body)
 	local note = m.type == "hard"
 		and "Installs to a game in your library, directly or on a clone you name. Remove puts things back."
 		or "Kept apart from the game and loaded when it starts; turn it on / off from the game's Mods menu (X on its card > Mods)."
+	if recomp then
+		note = st == "local" and "Already in Saber's mods folder (not from ModHack): installing over it keeps its saves and data."
+			or ("Play " .. m.game.name .. " to start it; its Mods menu switches back. Updates keep its saves and data.")
+	end
 	Gui_Label(col:next(22), note, { size = 15, color = "muted" })
 	col:skip(10)
 	local dr = col:rest()
