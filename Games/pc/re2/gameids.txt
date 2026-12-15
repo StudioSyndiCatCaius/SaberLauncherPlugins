@@ -1,0 +1,11 @@
+# Resident Evil 2 (1998), the GOG / Steam / Sourcenext PC release. PC games match a library game's title,
+# folder name or exe (case-insensitive). "Resident Evil 2" is also the 2019 remake's title: the mods'
+# install checks the folder, so a wrong match only gets a clear message.
+Resident Evil 2
+Resident Evil 2 (1998)
+Resident Evil 2 Classic
+Biohazard 2
+RE2Launcher.exe
+BH2Launcher.exe
+bio2.exe
+bio2 1.10.exe

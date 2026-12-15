@@ -1,8 +1,9 @@
--- KOTOR Academy (ModHack recomp, MODS.md). ModHack has already put the release into ctx.mod_dir, keeping
--- what was there (paths.txt, movieduels\, jedi-academy\), and app.lua finds Jedi Academy when it starts.
+-- KOTOR Academy (ModHack port, MODS.md). ModHack has already put the release into ctx.mod_dir (its folder in
+-- GAMES), keeping what was there (paths.txt, movieduels\, jedi-academy\), and its app.lua finds the games
+-- when it starts.
 -- What's left is Movie Duels, the Jedi Academy mod KOTOR Academy borrows its assets from (about 10 GB on
 -- ModDB, which only hands it out in a browser):
---   already here (movieduels\) or installed into Jedi Academy (Steam): nothing to do;
+--   already here (movieduels\) or installed into Jedi Academy (the library's, or Steam's): nothing to do;
 --   its archives in the Downloads folder (Update 8: parts 1 and 2): unpacked into movieduels\;
 --   else the player can open its downloads page, then Reinstall here once they're downloaded.
 
@@ -32,10 +33,15 @@ local function steam_libraries()
 	return libs
 end
 
--- Movie Duels installed into a Steam Jedi Academy (GameData\<its folder>\MD_Assets2.pk3).
-local function duels_in_ja()
-	for _, lib in ipairs(steam_libraries()) do
-		local gd = lib .. "\\steamapps\\common\\Jedi Academy\\GameData"
+-- Movie Duels installed into Jedi Academy (GameData\<its folder>\MD_Assets2.pk3): the one in Saber's
+-- library (ctx.sources: its exe's folder, GameData), else a Steam one.
+local function duels_in_ja(ctx)
+	local dirs = {}
+	for _, src in ipairs(ctx.sources or {}) do
+		if src.key == "pc/sw - jedi academy" then dirs[#dirs + 1] = src.dir end
+	end
+	for _, lib in ipairs(steam_libraries()) do dirs[#dirs + 1] = lib .. "\\steamapps\\common\\Jedi Academy\\GameData" end
+	for _, gd in ipairs(dirs) do
 		for _, d in ipairs(List_Dirs(gd) or {}) do
 			if Exists(gd .. "\\" .. d .. "\\MD_Assets2.pk3") then return true end
 		end
@@ -60,7 +66,7 @@ end
 
 function M.install(ctx)
 	local dest = ctx.mod_dir .. "/movieduels"
-	if ctx.exists(dest .. "/MD_Assets2.pk3") or duels_in_ja() then return end
+	if ctx.exists(dest .. "/MD_Assets2.pk3") or duels_in_ja(ctx) then return end
 	local files = downloaded()
 	if #files == 0 then
 		local i = ctx.ask("KOTOR Academy also needs Movie Duels, a Jedi Academy mod (about 10 GB, from ModDB). Download "
