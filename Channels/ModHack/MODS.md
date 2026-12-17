@@ -423,7 +423,11 @@ lists both and can unhide them. They are kept in `SAVE_DIR/hidden.txt` (a game a
 
 ### The game grid
 
-- Tabs: MY GAMES, ALL GAMES, INSTALLED, HIDDEN. Both game tabs list only games with mods found:
+- Tabs: MY GAMES, ALL GAMES, SABER MODS, INSTALLED, HIDDEN. **Saber Mods** lists the catalog's own mods
+  (the `Games/` folders of the repos in `sources.txt`, nothing from the mod sites), split into Soft mods,
+  Hard mods and Ports (a left column with their counts), with a search over mod and game names; a tile
+  shows the game, platform and author and an Installed / Update badge, and opens the mod's page. Hidden mods
+  are left out. Both game tabs list only games with mods found:
   catalog mods / ports, a site's count (DEG Mods, GameBanana), or for sites that find games by name
   (ModDB, mod.io, AyakaMods: every library game of their platforms) the site's page for the game and its
   first page of mods, looked up in the background one at a time ("looking for mods for N more..." while

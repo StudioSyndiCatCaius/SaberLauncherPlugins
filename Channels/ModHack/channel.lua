@@ -119,7 +119,7 @@ P.SITE_INI = SAVE_DIR .. "/sites.ini"            -- [site id] key = value (API k
 P.SITE_GAMES = CACHE .. "/site_games.ini"        -- [site id] <platform>/<name> = what find_game found
 P.SITE_MISS_DAYS = 3                             -- a game a site didn't have is looked up again after this
 local GAME_SORTS = { { id = "az", name = "A to Z" }, { id = "mods", name = "Most mods" }, { id = "za", name = "Z to A" } }
-P.TAB_FOCUS = { "games", "games", "installed", "hidden" } -- the widget each tab focuses
+P.TAB_FOCUS = { "games", "games", "saber_mods", "installed", "hidden" } -- the widget each tab focuses
 -- ports (mods/port/): new apps built on games' files, installed as their own game in GAMES_DIR
 P.ports = {}           -- catalog ports (also in mods_by, and in the mods of every game they use)
 P.all_games = {}       -- catalog key (lower case) -> game, also those loading_done leaves out (no mods)
@@ -2708,7 +2708,8 @@ local function side_row(rr, st, text, count, on, depth, icon)
 	if active then Draw_Outline(rr.x, rr.y, rr.w, rr.h, "accent", 2, 10) end
 end
 
-local TABS = { "MY GAMES", "ALL GAMES", "INSTALLED", "HIDDEN" }
+local saber_page -- SABER MODS tab (below)
+local TABS = { "MY GAMES", "ALL GAMES", "SABER MODS", "INSTALLED", "HIDDEN" }
 
 local function header(r)
 	local logo, rest = Gui_Cut(r, "left", 260, 20)
@@ -2966,9 +2967,76 @@ local function hidden_page(body)
 	end
 end
 
+-- SABER MODS: the catalog's own mods (the Games/ folders of the repos in sources.txt, set up for Saber),
+-- not the ones the mod sites list, by kind: soft / hard / ports, a search over mod and game names.
+P.SABER_KINDS = {
+	{ id = "soft", name = "Soft mods", none = "No soft mods in the catalog yet." },
+	{ id = "hard", name = "Hard mods", none = "No hard mods in the catalog yet." },
+	{ id = "port", name = "Ports", none = "No ports in the catalog yet." },
+}
+P.saber_kind, P.saber_query = 1, ""
+
+local function saber_mods(kind)
+	local out, q = {}, P.saber_query:lower()
+	for _, m in pairs(mods_by) do
+		if m.type == kind and not m.src and not is_hidden(m.key) and (q == "" or m.name:lower():find(q, 1, true)
+			or m.game.name:lower():find(q, 1, true)) then
+			out[#out + 1] = m
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.name:lower() ~= b.name:lower() then return a.name:lower() < b.name:lower() end
+		return a.game.name:lower() < b.game.name:lower()
+	end)
+	return out
+end
+
+saber_page = function(body)
+	local lists = {}
+	for i, k in ipairs(P.SABER_KINDS) do lists[i] = saber_mods(k.id) end
+	local side, main = Gui_Cut(body, "left", 320, 24)
+	Gui_Panel(side, { color = Gui_Alpha("panel", 190) })
+	Gui_Group("saber_kinds", { trap = "y" })
+	local kp = Gui_List("saber_kinds", Gui_Inset(side, 10), #P.SABER_KINDS, 50, function(i, rr, st)
+		side_row(rr, st, P.SABER_KINDS[i].name, #lists[i], P.saber_kind == i, 0)
+	end, { sel = P.saber_kind })
+	Gui_Group_End()
+	if kp then P.saber_kind = kp end
+	local kind = P.SABER_KINDS[P.saber_kind]
+	local list = lists[P.saber_kind]
+
+	local bar, rest = Gui_Cut(main, "top", 54, 14)
+	P.saber_query = Gui_TextInput("saber_search", bar, P.saber_query, "Search Saber mods and their games")
+	local line
+	line, rest = Gui_Cut(rest, "top", 22, 12)
+	Draw_Text_Fit(#list .. " " .. kind.name:lower() .. " from the Saber catalog" ..
+		(kind.id == "port" and "  ·  each installs as its own game in GAMES" or kind.id == "hard" and
+			"  ·  installed into a game in your library" or "  ·  turned on / off from the game's Mods menu"),
+		line.x, line.y, line.w, 16, "muted")
+	if #list == 0 then
+		if state == "loading" then
+			Gui_Progress(Gui_Center(rest, 420, 40), -1, "Loading the catalog...")
+		else
+			empty_card(rest, "Nothing here", P.saber_query ~= "" and ("Nothing matches \"" .. P.saber_query .. "\".") or kind.none)
+		end
+		return
+	end
+	local cols = math.max(2, math.floor(rest.w / 330))
+	local picked = Gui_Grid("saber_mods", rest, #list, { cols = cols, cell_h = tile_h(rest.w, cols, 18), gap = 18 }, function(i)
+		local m = list[i]
+		local t = { title = m.name, image = m.art or P.game_art(m.game) }
+		t.sub = m.game.name .. "  ·  " .. platform_name(m.game.platform) .. (m.author ~= "" and ("  ·  " .. m.author) or "")
+		local st = status(m)
+		t.badge = st == "update" and "Update" or st == "installed" and "Installed" or st == "local" and "On this PC" or nil
+		return t
+	end)
+	if picked then open_mod(list[picked]) end
+end
+
 local function list_page(body)
-	if tab == 3 then return installed_page(body) end
-	if tab == 4 then return hidden_page(body) end
+	if tab == 3 then return saber_page(body) end
+	if tab == 4 then return installed_page(body) end
+	if tab == 5 then return hidden_page(body) end
 	local rows = platform_rows(tab_games())
 	local still = platform == nil
 	for _, row in ipairs(rows) do if row.id == platform then still = true end end
