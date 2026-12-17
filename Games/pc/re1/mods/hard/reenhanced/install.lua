@@ -1,8 +1,8 @@
 -- RE:Enhance for Resident Evil (1996) (SonicB00M; moddb.com/mods/reenhance-re1). No mod.ini: the fields
 -- below are its catalog info, and install() is why it needs a script:
---   * the "for GOG version" package is a ModDB file, whose download link is made per visit, so it's asked
---     for when installing (the file page names a /downloads/start/<n> page, which names the mirror link;
---     the same steps as sites/moddb.lua's resolve) instead of a fixed url=
+--   * the "for GOG version" package (RE-ENHANCE_RE1_v2.0_GOG.zip, its files at the zip's top) is ModDB file
+--     288417, whose download link is made per visit, so it's asked for when installing (its
+--     /downloads/start/<n> page names the mirror link, as in sites/moddb.lua's resolve) instead of a url=
 --   * the package goes over the Japanese GOG install (Biohazard.exe + jpn\; on Steam the japanese\
 --     folder), which is checked first so an English / remake install gets a clear message
 --   * its files are laid over the game folder with backups (Remove puts the originals back), and the
@@ -10,7 +10,7 @@
 --   * the game's real folder comes from the library entry's saber.ini exe= (a Steam / GOG install outside
 --     APP/games), which a clone doesn't copy, so a clone of such a game is refused
 
-local PAGE = "https://www.moddb.com/mods/reenhance-re1/downloads/re-enhance-re1-v2-for-gog-version"
+local START = "https://www.moddb.com/downloads/start/288417"
 local ZIP = "RE-ENHANCE_RE1_v2.0_GOG.zip"
 
 local function win(p) return (p:gsub("/", "\\"):gsub("\\+$", "")) end
@@ -54,13 +54,11 @@ local function inside(path, dir)
 	return path == dir or path:sub(1, #dir + 1) == dir .. "\\"
 end
 
--- A ModDB file page -> its download, through the mirror link ModDB makes for this visit.
-local function moddb_fetch(m, page_url, to)
+-- A ModDB download (its /downloads/start/<n> page) -> the file, through the mirror link ModDB makes for
+-- this visit.
+local function moddb_fetch(m, start_url, to)
 	m.progress(-1, "Asking ModDB for the download...")
-	local page = m.get(page_url)
-	local start = page:match('href="(/[%w]+/start/%d+)"')
-	if not start then error("ModDB's page for RE:Enhance has no download any more: " .. page_url, 0) end
-	local start_page = m.get("https://www.moddb.com" .. start)
+	local start_page = m.get(start_url)
 	local mirror = start_page:match('href="(/downloads/mirror/[^"]+)"')
 		or start_page:match('href="https://www%.moddb%.com(/downloads/mirror/[^"]+)"')
 	if not mirror then error("ModDB didn't offer a download mirror for RE:Enhance (try its web page).", 0) end
@@ -95,7 +93,7 @@ return {
 			"has English text and voices. Downloads the 2.1 GB package for it from ModDB.",
 	},
 	homepage = "https://www.moddb.com/mods/reenhance-re1",
-	size = 2297807000, -- RE-ENHANCE_RE1_v2.0_GOG.zip, about 2.14 GB
+	size = 2299193894, -- RE-ENHANCE_RE1_v2.0_GOG.zip
 
 	install = function(m)
 		local dirs, root, ini, exe = game_dirs(m)
@@ -114,7 +112,7 @@ return {
 		end
 
 		local stage = m.files:match("^(.*)[/\\][^/\\]+$")
-		local zip = moddb_fetch(m, PAGE, stage .. "/re1dl/" .. ZIP)
+		local zip = moddb_fetch(m, START, stage .. "/re1dl/" .. ZIP)
 		m.progress(-1, "Unpacking (a few minutes)...")
 		m.unpack(zip, m.files .. "/pkg")
 		m.remove(zip)

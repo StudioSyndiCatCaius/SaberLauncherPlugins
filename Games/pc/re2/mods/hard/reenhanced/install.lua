@@ -1,27 +1,28 @@
 -- RE:Enhance for Resident Evil 2 (1998) (SonicB00M; moddb.com/mods/reenhance-re2). No mod.ini: the fields
 -- below are its catalog info, and install() is why it needs a script:
---   * since 4.0 RE:Enhance installs with its own small installer (RE_ENHANCE_Setup), which downloads the
---     assets, Classic REbirth and the rest itself and works on the Steam, GOG and Sourcenext versions.
---     It's a ModDB file, whose download link is made per visit, so it's asked for when installing (the
---     file page names a /downloads/start/<n> page, which names the mirror link; the same steps as
---     sites/moddb.lua's resolve) instead of a fixed url=
---   * the installer is a window of its own: ModHack says which folder to give it, opens it in the game's
---     folder and waits for it to close
---   * what the installer changes isn't known ahead, so the game folder's files up to BACKUP_MAX are backed
---     up first and the files it adds are remembered afterwards (m.added): Remove puts the folder back.
---     Bigger files (movies...) it replaces can't be put back; the end message says so if any were
+--   * the "for GOG version" package (RE-ENHANCE_RE2_v3.0_GOG.zip, 5.3 GB, its files at the zip's top:
+--     Resident Evil 2.exe, Classic REbirth's ddraw.dll, Pl0\ Pl1\ common\ zmovie\ hires\...) is ModDB file
+--     279073, whose download link is made per visit, so it's asked for when installing (its
+--     /downloads/start/<n> page names the mirror link, as in sites/moddb.lua's resolve) instead of a url=
+--   * it goes over the GOG install (any language: it brings its own game data), found by the GOG launcher
+--     (RE2Launcher.exe / BH2Launcher.exe) or an earlier RE:Enhance's Resident Evil 2.exe, so the 2019
+--     remake or a wrong folder gets a clear message
+--   * its readme warns it turns GOG's version into the Sourcenext one (no more GOG cloud saves), which the
+--     player is told before anything changes
+--   * its files are laid over the game folder with backups (Remove puts the originals back), and the
+--     library entry is pointed at Resident Evil 2.exe, as its readme says to start it
 --   * the game's real folder comes from the library entry's saber.ini exe= (a Steam / GOG install outside
 --     APP/games), which a clone doesn't copy, so a clone of such a game is refused
 
-local PAGE = "https://www.moddb.com/mods/reenhance-re2/downloads/re-enhance-re2-installer"
-local SETUP = "RE_ENHANCE_Setup.exe"
-local BACKUP_MAX = 32 * 1024 * 1024
-local LAUNCHERS = { "RE2Launcher.exe", "BH2Launcher.exe", "bio2.exe", "bio2 1.10.exe" }
+local START = "https://www.moddb.com/downloads/start/279073"
+local ZIP = "RE-ENHANCE_RE2_v3.0_GOG.zip"
+local EXE = "Resident Evil 2.exe"
+local LAUNCHERS = { "RE2Launcher.exe", "BH2Launcher.exe", EXE }
 
 local function win(p) return (p:gsub("/", "\\"):gsub("\\+$", "")) end
 
 -- The folders a library PC game's files can be in: its exe's (saber.ini exe=, absolute or in the game
--- folder), then the game folder. -> list, the game folder
+-- folder), then the game folder. -> list, the game folder, saber.ini's path, its exe
 local function game_dirs(m)
 	local g = m.game or {}
 	local root = win(g.root or "")
@@ -37,7 +38,7 @@ local function game_dirs(m)
 		out[#out + 1] = exe:match("^(.*)\\[^\\]+$")
 	end
 	if root ~= "" then out[#out + 1] = root end
-	return out, root
+	return out, root, saber .. "\\saber.ini", exe
 end
 
 local function has_launcher(m, d)
@@ -45,16 +46,12 @@ local function has_launcher(m, d)
 	return false
 end
 
--- RE2's folder: the one with its launcher (GOG: RE2Launcher.exe / BH2Launcher.exe; Classic REbirth's
--- bio2.exe), else one with its data (Pl0\, or the GOG language folders' japanese\Pl0\).
+-- RE2's GOG folder: the one with its launcher, also from one of its language folders (<game>\japanese).
 local function re2_dir(m, dirs)
 	for _, d in ipairs(dirs) do
 		if has_launcher(m, d) then return d end
-		local parent = d:match("^(.*)\\[^\\]+$") -- a language folder (GOG: <game>\japanese)
+		local parent = d:match("^(.*)\\[^\\]+$")
 		if parent and has_launcher(m, parent) then return parent end
-	end
-	for _, d in ipairs(dirs) do
-		if m.is_dir(d .. "\\Pl0") or m.is_dir(d .. "\\japanese\\Pl0") then return d end
 	end
 end
 
@@ -63,116 +60,89 @@ local function inside(path, dir)
 	return path == dir or path:sub(1, #dir + 1) == dir .. "\\"
 end
 
--- A ModDB file page -> its download, through the mirror link ModDB makes for this visit.
-local function moddb_fetch(m, page_url, to)
+-- A ModDB download (its /downloads/start/<n> page) -> the file, through the mirror link ModDB makes for
+-- this visit.
+local function moddb_fetch(m, start_url, to)
 	m.progress(-1, "Asking ModDB for the download...")
-	local page = m.get(page_url)
-	local start = page:match('href="(/[%w]+/start/%d+)"')
-	if not start then error("ModDB's page for RE:Enhance has no download any more: " .. page_url, 0) end
-	local start_page = m.get("https://www.moddb.com" .. start)
+	local start_page = m.get(start_url)
 	local mirror = start_page:match('href="(/downloads/mirror/[^"]+)"')
 		or start_page:match('href="https://www%.moddb%.com(/downloads/mirror/[^"]+)"')
 	if not mirror then error("ModDB didn't offer a download mirror for RE:Enhance (try its web page).", 0) end
-	m.progress(0, "Downloading RE:Enhance's installer...")
+	m.progress(0, "Downloading " .. ZIP .. " (5.3 GB)...")
 	m.fetch("https://www.moddb.com" .. mirror:gsub("&amp;", "&"), to)
 	local f = io.open(to, "rb")
-	local head = f and f:read(2) or ""
+	local head = f and f:read(4) or ""
 	if f then f:close() end
-	if head ~= "MZ" then error("ModDB sent something other than RE:Enhance's installer. Try again later, or its web page.", 0) end
+	if head ~= "PK\3\4" then error("ModDB sent something other than RE:Enhance's zip. Try again later, or its web page.", 0) end
 	return to
 end
 
-local function mb(n) return string.format("%.0f MB", n / 1048576) end
+-- The package's top: past the single folder an archive may wrap everything in.
+local function package_root(dir)
+	while true do
+		local files, dirs = List_Dir(dir) or {}, List_Dirs(dir) or {}
+		if #files > 0 or #dirs ~= 1 then return dir end
+		dir = dir .. "/" .. dirs[1]
+	end
+end
 
 return {
 	name = "RE:Enhance",
 	author = "SonicB00M",
-	version = "4",
+	version = "3.0",
 	description = {
 		"Resident Evil 2's pre-rendered backgrounds rebuilt in high resolution: upscaled with AI tools, then " ..
-			"thousands of edits by hand, true to the originals, with widescreen support (Steam Deck too). Built " ..
-			"on Classic REbirth, the TeamX HD mod and the Seamless HD Project; every part can be turned off. No " ..
+			"thousands of edits by hand, true to the originals, with updated character, enemy and door textures " ..
+			"and better portraits. Built on Classic REbirth, the TeamX HD mod and the Seamless HD Project. No " ..
 			"levels, items or music are changed.",
-		"Installs with RE:Enhance's own installer, which ModHack opens on your game's folder: it downloads the " ..
-			"rest (about 760 MB of assets) itself. Works on the GOG, Steam and Sourcenext versions. ModHack backs " ..
-			"the game's files up first, so Remove puts the game back.",
+		"For the GOG release (any language), unmodified. It turns it into the Sourcenext version, so GOG's " ..
+			"cloud saves stop working. Downloads the 5.3 GB package from ModDB; keep about 16 GB free while it " ..
+			"installs.",
 	},
 	homepage = "https://www.moddb.com/mods/reenhance-re2",
-	size = 2285895, -- RE_ENHANCE_Setup.4.exe; it downloads the rest itself
+	size = 5685234287, -- RE-ENHANCE_RE2_v3.0_GOG.zip
 
 	install = function(m)
-		local dirs, root = game_dirs(m)
+		local dirs, root, ini, exe = game_dirs(m)
 		local dir = re2_dir(m, dirs)
 		if not dir then
-			error("RE:Enhance goes into Resident Evil 2 (1998)'s folder (the one with RE2Launcher.exe or " ..
+			error("RE:Enhance goes into Resident Evil 2 (1998)'s GOG folder (the one with RE2Launcher.exe or " ..
 				"BH2Launcher.exe), and " .. m.game.title .. " doesn't point at one. The 2019 remake isn't the same game.", 0)
 		end
 		if m.is_copy and not inside(dir, root) then
 			error("This game's files are in " .. dir .. " (its Steam / GOG folder), which a clone doesn't copy. " ..
-				"Use Install directly instead: Remove puts the game's files back.", 0)
+				"Use Install directly instead: Remove puts the original files back.", 0)
 		end
-
-		local stage = m.files:match("^(.*)[/\\][^/\\]+$")
-		local setup = win(moddb_fetch(m, PAGE, stage .. "/re2dl/" .. SETUP))
-
-		if m.ask("RE:Enhance's installer opens next, in a window of its own. When it asks for your Resident Evil 2 " ..
-				"folder, choose:\n\n" .. dir .. "\n\nLet it download and finish, then close it to come back here." ..
-				(m.is_copy and "" or " ModHack backs up the game's files first, so Remove can put them back."),
-				{ "Continue", "Cancel" }) ~= 1 then
+		if not m.is_copy and m.ask("RE:Enhance turns GOG's Resident Evil 2 into the Sourcenext version: GOG's cloud " ..
+				"saves stop working for it (your save files stay). Remove puts the GOG version back.",
+				{ "Install", "Cancel" }) ~= 1 then
 			error("cancelled", 0)
 		end
 
-		-- the folder as it is now: its files' sizes, and backups of all but the big ones
-		local before, big = {}, {}
-		local files = m.walk(dir)
+		local stage = m.files:match("^(.*)[/\\][^/\\]+$")
+		local zip = moddb_fetch(m, START, stage .. "/re2dl/" .. ZIP)
+		m.progress(-1, "Unpacking (a few minutes)...")
+		m.unpack(zip, m.files .. "/pkg")
+		m.remove(zip)
+		local src = package_root(m.files .. "/pkg")
+		if not m.exists(src .. "/" .. EXE) then
+			error("RE:Enhance's package isn't laid out as expected (no " .. EXE .. " at its top).", 0)
+		end
+
+		-- over the game folder, every replaced file backed up and every added one remembered
+		local files = m.walk(src)
 		for i, rel in ipairs(files) do
-			local path = dir .. "\\" .. win(rel)
-			local size = m.size(path) or 0
-			before[path:lower()] = size
-			if size <= BACKUP_MAX then
-				if i % 25 == 1 then m.progress(i / #files, "Backing up the game's files (" .. i .. " of " .. #files .. ")...") end
-				m.backup(path)
-			else
-				big[path:lower()] = true
-			end
+			if i % 25 == 1 then m.progress(i / #files, "Copying RE:Enhance into the game (" .. i .. " of " .. #files .. ")...") end
+			local dest = dir .. "\\" .. win(rel)
+			m.backup(dest)
+			m.copy(src .. "/" .. rel, dest)
 		end
 
-		m.progress(-1, "Waiting for RE:Enhance's installer (close it when it's done)...")
-		local ran, code = pcall(m.run, setup, "", dir)
-		if not ran then
-			-- Windows refused (an installer that asks for administrator rights can't be started this way):
-			-- keep it where the player can run it by hand
-			local keep = SAVE_DIR .. "/tools/" .. SETUP
-			m.copy(setup, keep)
-			error("Saber couldn't start RE:Enhance's installer (" .. tostring(code):gsub("^.-:%d+: ", "") .. "). It's " ..
-				"kept here, to run yourself on " .. dir .. ":\n\n" .. win(keep), 0)
-		end
-		m.log("RE_ENHANCE_Setup exited with " .. tostring(code))
-
-		-- what it did: added files are remembered (Remove deletes them); big replaced ones can't be put back
-		m.progress(-1, "Looking at what the installer changed...")
-		local added, changed, lost = 0, 0, {}
-		for _, rel in ipairs(m.walk(dir)) do
-			local path = dir .. "\\" .. win(rel)
-			local was = before[path:lower()]
-			if not was then
-				added = added + 1
-				m.added(path)
-			elseif (m.size(path) or 0) ~= was then
-				changed = changed + 1
-				if big[path:lower()] then lost[#lost + 1] = rel end
-			end
-		end
-		if added == 0 and changed == 0 then
-			error("RE:Enhance's installer didn't change anything in " .. dir .. " (closed before it finished, or " ..
-				"given another folder?). Install again to retry.", 0)
-		end
-		if #lost > 0 and not m.is_copy then
-			local sz = 0
-			for _, rel in ipairs(lost) do sz = sz + (before[(dir .. "\\" .. win(rel)):lower()] or 0) end
-			m.ask("RE:Enhance is installed. It also replaced " .. #lost .. " big file(s) (" .. lost[1] ..
-				(#lost > 1 and ", ..." or "") .. ", " .. mb(sz) .. ") that weren't backed up: after Remove, let " ..
-				"Steam / GOG verify the game to get those back.", { "OK" })
+		-- the library starts Resident Evil 2.exe (Classic REbirth), not GOG's launcher
+		local want = dir .. "\\" .. EXE
+		if m.exists(ini) and (not exe or exe:lower() ~= want:lower()) then
+			m.backup(ini)
+			m.ini_set(ini, "exe", inside(want, root) and want:sub(#root + 2) or want)
 		end
 	end,
 }

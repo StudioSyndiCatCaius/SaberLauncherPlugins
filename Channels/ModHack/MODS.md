@@ -229,11 +229,11 @@ What `m` holds:
 | `m.crc32(data)`, `m.crc_hex(n)`, `m.step()`, `m.log(text)` | |
 
 A full example, a hack whose patch is a GitHub release asset: `Games/snes/chrono trigger/mods/hard/shrek trigger/install.lua`.
-PC examples: `Games/pc/re1/mods/hard/reenhanced` (a ModDB download: its per-visit mirror link asked for with
-`m.get`, files laid over the game with backups, the library entry pointed at the mod's exe),
-`Games/pc/re2/mods/hard/reenhanced` (the mod's own GUI installer, `m.run`, with the folder backed up first and
-the files it added recorded with `m.added`) and `Games/pc/sw - kotor/mods/hard/KMRP` (a `github=` installer run
-headless; its `uninstall` is the installer's own restore). All three find the game's real folder from the
+PC examples: `Games/pc/re1/mods/hard/reenhanced` and `Games/pc/re2/mods/hard/reenhanced` (ModDB downloads:
+the mirror link ModDB makes per visit is read from the file's `/downloads/start/<n>` page with `m.get`, the
+package's files are laid over the game with backups, the library entry is pointed at the mod's exe) and
+`Games/pc/sw - kotor/mods/hard/KMRP` (a `github=` installer run headless with `m.run`; its `uninstall` is the
+installer's own restore). All three find the game's real folder from the
 library entry's `saber.ini` `exe=` (a Steam / GOG install outside GAMES) and refuse a clone that wouldn't
 copy it.
 

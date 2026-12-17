@@ -9,3 +9,4 @@ RE2Launcher.exe
 BH2Launcher.exe
 bio2.exe
 bio2 1.10.exe
+Resident Evil 2.exe
