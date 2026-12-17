@@ -423,11 +423,16 @@ lists both and can unhide them. They are kept in `SAVE_DIR/hidden.txt` (a game a
 
 ### The game grid
 
-- Tabs: MY GAMES, ALL GAMES, SABER MODS, INSTALLED, HIDDEN. **Saber Mods** lists the catalog's own mods
+- Tabs: MY GAMES, ALL GAMES, SABER MODS, SITES, INSTALLED, HIDDEN. **Saber Mods** lists the catalog's own mods
   (the `Games/` folders of the repos in `sources.txt`, nothing from the mod sites), split into Soft mods,
   Hard mods and Ports (a left column with their counts), with a search over mod and game names; a tile
   shows the game, platform and author and an Installed / Update badge, and opens the mod's page. Hidden mods
-  are left out. Both game tabs list only games with mods found:
+  are left out. **Sites** lists every mod site (its games, how many are yours, a "Needs <setting>" badge);
+  picking one shows that site's games, since sites list their mods per game. Sites can have thousands, so
+  the list filters itself: **Your games** first when you have any of them (else All games), games the site
+  has no mods for left out, hidden games and the NSFW filter applied, most mods first; a platform column,
+  search, A to Z and the site's setting button on top. Picking a game opens its mods on that site (the
+  usual browser), and Back returns to the site. Both game tabs list only games with mods found:
   catalog mods / ports, a site's count (DEG Mods, GameBanana), or for sites that find games by name
   (ModDB, mod.io, AyakaMods: every library game of their platforms) the site's page for the game and its
   first page of mods, looked up in the background one at a time ("looking for mods for N more..." while
@@ -443,6 +448,12 @@ lists both and can unhide them. They are kept in `SAVE_DIR/hidden.txt` (a game a
   sites report, as filtered by NSFW), Z to A; kept in `settings.ini` (`sort =`).
 - **Favorite** (a star button on a game's page or site list) lists the game first in every order and
   adds a **Favorites** row to the platform column. Kept in `SAVE_DIR/favorites.txt`.
+- A game page offers **Browse <site>** only for sites that have mods for it: a site whose count for the
+  game is known to be 0 isn't listed (there, on a game's tile, or as an "On <site>" button); one whose
+  count isn't known yet still is.
+- Installing a soft mod or a port for a game you don't have (not in GAMES or on a drive; a port: any game
+  it needs) asks first: it installs, but does nothing / won't start until you have the game. Hard mods
+  already need one of your copies.
 - Opening a game puts the cursor on its top mod, or, when all its mods are on sites, on the first
   site's Browse button. A site's list has buttons for the game's other sites in its head.
 - A mod page shows the site's screenshots in a strip under the main picture; focusing or clicking one

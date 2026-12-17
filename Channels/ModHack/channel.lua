@@ -119,7 +119,8 @@ P.SITE_INI = SAVE_DIR .. "/sites.ini"            -- [site id] key = value (API k
 P.SITE_GAMES = CACHE .. "/site_games.ini"        -- [site id] <platform>/<name> = what find_game found
 P.SITE_MISS_DAYS = 3                             -- a game a site didn't have is looked up again after this
 local GAME_SORTS = { { id = "az", name = "A to Z" }, { id = "mods", name = "Most mods" }, { id = "za", name = "Z to A" } }
-P.TAB_FOCUS = { "games", "games", "saber_mods", "installed", "hidden" } -- the widget each tab focuses
+P.TAB_FOCUS = { "games", "games", "saber_mods", "sites", "installed", "hidden" } -- the widget each tab focuses
+P.SITES_TAB = 4
 -- ports (mods/port/): new apps built on games' files, installed as their own game in GAMES_DIR
 P.ports = {}           -- catalog ports (also in mods_by, and in the mods of every game they use)
 P.all_games = {}       -- catalog key (lower case) -> game, also those loading_done leaves out (no mods)
@@ -734,27 +735,41 @@ end
 -- (GameBanana: one small request per game) or, for sites that find games by name, cnt.probe; those
 -- are kept in counts.txt and asked again after a day (the old count meanwhile). They can't tell adult
 -- ones, so "only" skips them. -> count, known (false: a count is still being asked for)
-local function mod_count(g)
+-- One site's count for its game (x = an entry of g.sites), through the NSFW filter. -> n | nil (the site
+-- can't tell, or not known yet), pending (true while it's being asked for)
+local function site_count(x)
 	if not cnt.map then cnt.load() end
+	local sg = x.game
+	if tonumber(sg.count) then
+		local all, adult = tonumber(sg.count), tonumber(sg.adult) or 0
+		return nsfw_mode == "all" and all or nsfw_mode == "only" and adult or all - adult, false
+	end
+	if type(x.site.def.count) ~= "function" and not sg.lookup then return nil, false end
+	if nsfw_mode == "only" then return 0, false end -- it can't tell adult ones
+	local key = sg.lookup and (x.site.id .. "/find/" .. sg.platform .. "/" .. P.title_words(sg.search))
+		or (x.site.id .. "/" .. tostring(sg.site_id or sg.name))
+	local c = cnt.map[key]
+	if not c or os.time() - c.t > cnt.ttl then
+		if sg.lookup then cnt.probe(x, key) else cnt.want(x, key) end
+	end
+	return c and c.n or nil, not c and not cnt.failed[key]
+end
+
+local function mod_count(g)
 	local n = nsfw_mode == "only" and 0 or #g.mods
 	local known = true
 	for _, x in ipairs(g.sites or {}) do
-		local sg = x.game
-		if tonumber(sg.count) then
-			local all, adult = tonumber(sg.count), tonumber(sg.adult) or 0
-			n = n + (nsfw_mode == "all" and all or nsfw_mode == "only" and adult or all - adult)
-		elseif nsfw_mode ~= "only" and (type(x.site.def.count) == "function" or sg.lookup) then
-			local key = sg.lookup and (x.site.id .. "/find/" .. sg.platform .. "/" .. P.title_words(sg.search))
-				or (x.site.id .. "/" .. tostring(sg.site_id or sg.name))
-			local c = cnt.map[key]
-			if c then n = n + c.n end
-			if not c or os.time() - c.t > cnt.ttl then
-				if sg.lookup then cnt.probe(x, key) else cnt.want(x, key) end
-				if not c and not cnt.failed[key] then known = false end
-			end
-		end
+		local c, pending = site_count(x)
+		n = n + (c or 0)
+		if pending then known = false end
 	end
 	return n, known
+end
+
+-- Whether a game's site has mods for it: not when its count is known to be 0 (unknown counts count).
+function P.has_mods(x)
+	local c = site_count(x)
+	return c == nil or c > 0
 end
 
 local function installed_count(g)
@@ -2082,6 +2097,28 @@ local function install_to_library(m)
 	end
 end
 
+-- Soft mods and ports can be installed for a game the player doesn't have: say so first, then go().
+-- (Hard mods can't: they pick one of the player's copies.) Skipped on a Saber that can't list the library.
+function P.confirm_owned(m, go)
+	if not has_library then return go() end
+	local text
+	if m.type == "port" then
+		local missing = P.port_missing(m)
+		if #missing > 0 then
+			text = m.name .. " needs " .. table.concat(missing, ", ") .. " to run, and " ..
+				(#missing == 1 and "it isn't" or "they aren't") .. " in your library or on a drive. It installs, " ..
+				"but won't start until you add " .. (#missing == 1 and "it" or "them") .. " to GAMES."
+		end
+	elseif m.type == "soft" and #owned(m.game) == 0 then
+		text = "You don't have " .. m.game.name .. " in your library or on a drive. " .. m.name ..
+			" installs, but it only does something once you play that game."
+	end
+	if not text then return go() end
+	Dialog_Info(text .. "\n\nInstall anyway?", { "Install anyway", "Cancel" }, function(i)
+		if i == 1 and not busy() then go() end
+	end)
+end
+
 local function install(m)
 	if busy() then return end
 	if not Online() then
@@ -2090,7 +2127,9 @@ local function install(m)
 	end
 	if m.src then return install_site(m) end
 	if status(m) == "local" and m.type ~= "port" then return end -- a port installs over it, keeping its files
-	if m.type == "soft" or m.type == "port" then return start_job(m, install_job, nil, nil) end
+	if m.type == "soft" or m.type == "port" then
+		return P.confirm_owned(m, function() start_job(m, install_job, nil, nil) end)
+	end
 	install_to_library(m)
 end
 
@@ -2226,7 +2265,7 @@ local function install_site_file(m, f)
 		end
 		m.folder = folder
 	end
-	start_job(m, install_job, nil, nil)
+	P.confirm_owned(m, function() start_job(m, install_job, nil, nil) end)
 end
 
 -- A download picked: asks for a setting the site needs to download it (f.needs = its key, f.needs_text
@@ -2428,7 +2467,9 @@ local function open_game(g)
 	local shown = 0
 	for _, m in ipairs(g.mods) do if not is_hidden(m.key) and nsfw_ok(m.nsfw) then shown = shown + 1 end end
 	Gui_Select("mods_" .. g.key, 1)
-	want_focus = shown == 0 and g.sites and "site_1" or ("mods_" .. g.key)
+	local first = nil -- the first site still listed (one with no mods for the game isn't)
+	for i, src in ipairs(g.sites or {}) do if not first and P.has_mods(src) then first = i end end
+	want_focus = shown == 0 and first and ("site_" .. first) or ("mods_" .. g.key)
 end
 
 local function open_mod(m)
@@ -2444,8 +2485,12 @@ local function go_back()
 		if browse then want_focus = "b_grid"
 		else want_focus = game_page and ("mods_" .. game_page.key) or P.TAB_FOCUS[tab] end
 	elseif browse then
-		want_focus = "site_" .. browse.src_i
+		-- opened from a game page (its site buttons) or from the SITES tab's site page
+		want_focus = game_page and ("site_" .. browse.src_i) or (tab == P.SITES_TAB and "site_games") or P.TAB_FOCUS[tab]
 		browse = nil
+	elseif tab == P.SITES_TAB and P.site_open and not game_page then
+		P.site_open = nil
+		want_focus = "sites"
 	elseif game_page then
 		game_page = nil
 		want_focus = P.TAB_FOCUS[tab]
@@ -2709,7 +2754,7 @@ local function side_row(rr, st, text, count, on, depth, icon)
 end
 
 local saber_page -- SABER MODS tab (below)
-local TABS = { "MY GAMES", "ALL GAMES", "SABER MODS", "INSTALLED", "HIDDEN" }
+local TABS = { "MY GAMES", "ALL GAMES", "SABER MODS", "SITES", "INSTALLED", "HIDDEN" }
 
 local function header(r)
 	local logo, rest = Gui_Cut(r, "left", 260, 20)
@@ -2720,7 +2765,7 @@ local function header(r)
 	if changed then
 		tab, game_page, mod_page, browse = sel, nil, nil, nil
 		if pick then close_picker() end
-		want_focus = P.TAB_FOCUS[tab]
+		want_focus = (tab == P.SITES_TAB and P.site_open) and "site_games" or P.TAB_FOCUS[tab]
 	end
 	local n = 0
 	for _ in pairs(registry) do n = n + 1 end
@@ -3033,10 +3078,190 @@ saber_page = function(body)
 	if picked then open_mod(list[picked]) end
 end
 
+-- SITES: every mod site (sites/*.lua), then a site's games with their mods on it. Sites list mods per game
+-- (their list(s, game, q)), so a site's mods are reached through its games; picking one opens the usual
+-- site browser (categories, search, sort, more pages). Sites can have thousands, so the list filters
+-- itself: your games first (when you have any of them), games it has no mods for left out, the NSFW
+-- filter and hidden games applied, most mods first; platform, search and A to Z on top.
+P.site_open = nil  -- the site whose games are shown
+P.site_who = nil   -- "mine" | "all"; nil = mine when the player has any of its games
+P.site_plat, P.site_query, P.site_sort = nil, "", 1
+P.SITE_SORTS = { { id = "mods", name = "Most mods" }, { id = "az", name = "A to Z" } }
+P.site_cache = {}  -- site.id -> { t, list = { {g, i, x, mine} } } (owned() is too slow for every frame)
+
+-- A site's games: { g, i = its index in g.sites, x = that entry, mine = the player has it }, cached 2 s.
+function P.site_games(site)
+	local c = P.site_cache[site.id]
+	if c and Time() - c.t < 2 then return c.list end
+	local list = {}
+	for _, g in ipairs(games) do
+		for i, x in ipairs(g.sites or {}) do
+			if x.site == site then
+				list[#list + 1] = { g = g, i = i, x = x, mine = #owned(g) > 0 }
+				break
+			end
+		end
+	end
+	P.site_cache[site.id] = { t = Time(), list = list }
+	return list
+end
+
+-- The setting a site still needs (its first one, unset), for a badge: its name, else nil.
+function P.site_needs(site)
+	local st = type(site.def.settings) == "table" and site.def.settings[1] or nil
+	if st and not P.site_setting(site, st.key) then return P.setting_def(site, st.key).name or st.key end
+end
+
+function P.sites_list(body)
+	if #sites == 0 then
+		empty_card(body, "No mod sites", "This ModHack has no sites/*.lua scripts.")
+		return
+	end
+	local cols = math.max(2, math.floor(body.w / 360))
+	local picked = Gui_Grid("sites", body, #sites, { cols = cols, cell_h = tile_h(body.w, cols, 18), gap = 18 }, function(i)
+		local site = sites[i]
+		local list, mine = P.site_games(site), 0
+		for _, it in ipairs(list) do if it.mine then mine = mine + 1 end end
+		local sub = #list .. (#list == 1 and " game" or " games") .. (mine > 0 and ("  ·  " .. mine .. " of yours") or "")
+		if site.discovering then sub = sub .. "  ·  finding games..." end
+		local need = P.site_needs(site)
+		local art = nil -- the art of its first game of yours, else its first game
+		for _, it in ipairs(list) do if it.mine then art = P.game_art(it.g) break end end
+		if not art and list[1] then art = P.game_art(list[1].g) end
+		return { title = site.name, image = art, sub = sub, badge = need and ("Needs " .. need) or nil }
+	end)
+	if picked then
+		P.site_open, P.site_who, P.site_plat, P.site_query = sites[picked], nil, nil, ""
+		want_focus = "site_games"
+	end
+end
+
+function P.site_page(body, site)
+	local all = P.site_games(site)
+	local mine_n = 0
+	for _, it in ipairs(all) do if it.mine then mine_n = mine_n + 1 end end
+	local who = P.site_who or (mine_n > 0 and "mine" or "all")
+
+	-- the automatic filters, then the player's (platform, search)
+	local base, plats, plat_n = {}, {}, {}
+	for _, it in ipairs(all) do
+		if (who == "all" or it.mine) and game_listed(it.g) and not game_hidden(it.g) and P.has_mods(it.x) then
+			base[#base + 1] = it
+			local p = it.g.platform
+			if not plat_n[p] then plats[#plats + 1] = p end
+			plat_n[p] = (plat_n[p] or 0) + 1
+		end
+	end
+	table.sort(plats, function(a, b) return platform_name(a) < platform_name(b) end)
+	if P.site_plat and not plat_n[P.site_plat] then P.site_plat = nil end
+	local q = P.site_query:lower()
+	local list, counting = {}, 0
+	for _, it in ipairs(base) do
+		if (not P.site_plat or it.g.platform == P.site_plat) and (q == "" or it.g.name:lower():find(q, 1, true)) then
+			local n, pending = site_count(it.x)
+			it.n = n
+			if pending then counting = counting + 1 end
+			list[#list + 1] = it
+		end
+	end
+	local by = P.SITE_SORTS[P.site_sort].id
+	table.sort(list, function(a, b)
+		if by == "mods" and (a.n or -1) ~= (b.n or -1) then return (a.n or -1) > (b.n or -1) end
+		return a.g.name:lower() < b.g.name:lower()
+	end)
+
+	-- left: whose games, then platforms
+	local rows = {
+		{ text = "Your games", count = mine_n, on = who == "mine", who = "mine" },
+		{ text = "All games", count = #all, on = who == "all", who = "all" },
+	}
+	if #plats > 1 then
+		rows[#rows + 1] = { text = "All platforms", count = #base, on = P.site_plat == nil, plat = false, icon = "all" }
+		for _, p in ipairs(plats) do
+			rows[#rows + 1] = { text = platform_name(p), count = plat_n[p], on = P.site_plat == p, plat = p, icon = p }
+		end
+	end
+	local side, main = Gui_Cut(body, "left", 320, 24)
+	Gui_Panel(side, { color = Gui_Alpha("panel", 190) })
+	Gui_Group("site_filters", { trap = "y" })
+	local sp = Gui_List("site_filters", Gui_Inset(side, 10), #rows, 50, function(i, rr, st)
+		local row = rows[i]
+		side_row(rr, st, row.text, row.count, row.on, row.plat ~= nil and 1 or 0, row.icon)
+	end)
+	Gui_Group_End()
+	if sp then
+		local row = rows[sp]
+		if row.who then P.site_who = row.who else P.site_plat = row.plat or nil end
+	end
+
+	-- head: Back, the site, its setting
+	local head, rest = Gui_Cut(main, "top", 44, 10)
+	local back_r
+	back_r, head = Gui_Cut(head, "left", 120, 18)
+	if Gui_Button("site_back", back_r, "Back", { size = 17 }) then go_back() end
+	local need = P.site_needs(site)
+	local st = type(site.def.settings) == "table" and site.def.settings[1] or nil
+	if st then
+		local set_r
+		set_r, head = Gui_Cut(head, "right", 260, 12)
+		local name = P.setting_def(site, st.key).name or st.key
+		if Gui_Button("site_setting", set_r, (need and "Enter " or "Change ") .. name, { size = 16 }) then
+			open_site_setting(site, st.key, function() P.site_cache[site.id] = nil end)
+		end
+	end
+	Gui_Label(head, site.name, { size = 30, valign = "center" })
+
+	local bar
+	bar, rest = Gui_Cut(rest, "top", 54, 14)
+	local nsfw_r, sort_r, search_r
+	nsfw_r, search_r = Gui_Cut(bar, "right", 215, 12)
+	sort_r, search_r = Gui_Cut(search_r, "right", 230, 12)
+	P.site_query = Gui_TextInput("site_search", search_r, P.site_query, "Search " .. site.name .. "'s games")
+	local names = {}
+	for i, so in ipairs(P.SITE_SORTS) do names[i] = "Sort: " .. so.name end
+	dropdown("site_sort", sort_r, names, P.site_sort, function(i) P.site_sort = i end)
+	nsfw_button("site_nsfw", nsfw_r)
+
+	local line
+	line, rest = Gui_Cut(rest, "top", 22, 12)
+	Draw_Text_Fit(#list .. (#list == 1 and " game" or " games") .. " with mods on " .. site.name ..
+		(who == "mine" and " (yours)" or "") .. "  ·  pick one for its mods" ..
+		(counting > 0 and ("  ·  counting mods for " .. counting .. " more...") or "") ..
+		(need and ("  ·  needs your " .. need) or ""), line.x, line.y, line.w, 16, need and "warn" or "muted")
+	if #list == 0 then
+		if site.discovering or state == "loading" then
+			Gui_Progress(Gui_Center(rest, 420, 40), -1, "Finding " .. site.name .. "'s games...")
+		elseif who == "mine" and #all > 0 and q == "" then
+			if empty_card(rest, "None of your games", site.name .. " has no mods for the games in your library or on your drives.", "Show all its games") then
+				P.site_who = "all"
+			end
+		else
+			empty_card(rest, "No games here", q ~= "" and ("Nothing matches \"" .. P.site_query .. "\".") or "Nothing for this filter.")
+		end
+		return
+	end
+	local cols = math.max(2, math.floor(rest.w / 330))
+	local picked = Gui_Grid("site_games", rest, #list, { cols = cols, cell_h = tile_h(rest.w, cols, 18), gap = 18 }, function(i)
+		local it = list[i]
+		local t = { title = it.g.name, image = P.game_art(it.g) }
+		t.sub = platform_name(it.g.platform) .. "  ·  " .. (it.n and (it.n .. (it.n == 1 and " mod" or " mods")) or "counting...")
+		if it.n then t.count = it.n end
+		if it.mine then t.badge = "In library" end
+		return t
+	end)
+	if picked then open_browse(list[picked].g, list[picked].i) end
+end
+
+function P.sites_page(body)
+	if P.site_open then return P.site_page(body, P.site_open) end
+	return P.sites_list(body)
+end
+
 local function list_page(body)
 	if tab == 3 then return saber_page(body) end
-	if tab == 4 then return installed_page(body) end
-	if tab == 5 then return hidden_page(body) end
+	if tab == P.SITES_TAB then return P.sites_page(body) end
+	if tab == 5 then return installed_page(body) end
+	if tab == 6 then return hidden_page(body) end
 	local rows = platform_rows(tab_games())
 	local still = platform == nil
 	for _, row in ipairs(rows) do if row.id == platform then still = true end end
@@ -3104,7 +3329,7 @@ local function list_page(body)
 		if ports > 0 then t.sub = t.sub .. "  ·  " .. ports .. (ports == 1 and " port" or " ports") end
 		local named = {}
 		for _, src in ipairs(g.sites or {}) do
-			if not named[src.site.name] then t.sub = t.sub .. "  ·  " .. src.site.name end
+			if not named[src.site.name] and P.has_mods(src) then t.sub = t.sub .. "  ·  " .. src.site.name end
 			named[src.site.name] = true
 		end
 		if n > 0 then t.badge = n .. " installed" elseif tab ~= 1 and #owned(g) > 0 then t.badge = "In library" end
@@ -3165,12 +3390,13 @@ local function game_view(body)
 		Gui_Label(col:next(lines * 24), about, { size = 17, color = "muted", wrap = true })
 		col:skip(8)
 	end
-	-- mod sites (sites/*.lua) that cover this game
-	local srcs = g.sites or {}
+	-- mod sites (sites/*.lua) that cover this game and have mods for it (a known 0 leaves the site out)
+	local srcs = {}
+	for i, src in ipairs(g.sites or {}) do if P.has_mods(src) then srcs[#srcs + 1] = i end end
 	if #srcs > 0 then
 		local cells = Gui_Split(col:next(64), "h", math.max(2, #srcs), 12)
-		for i, src in ipairs(srcs) do
-			if cells[i] and accent_button("site_" .. i, cells[i], "Browse " .. src.site.name, { size = 20 }) then open_browse(g, i) end
+		for k, i in ipairs(srcs) do
+			if cells[k] and accent_button("site_" .. i, cells[k], "Browse " .. g.sites[i].site.name, { size = 20 }) then open_browse(g, i) end
 		end
 		col:skip(10)
 	end
@@ -3236,7 +3462,7 @@ local function browse_view(body)
 	acts, head = Gui_Cut(head, "right", 400, 12)
 	game_actions("b_game", acts, g)
 	for j = #g.sites, 1, -1 do -- the game's other sites
-		if j ~= b.src_i then
+		if j ~= b.src_i and P.has_mods(g.sites[j]) then
 			local sr
 			sr, head = Gui_Cut(head, "right", math.max(150, Text_Width(g.sites[j].site.name, 16) + 70), 12)
 			if Gui_Button("b_site_" .. j, sr, "On " .. g.sites[j].site.name, { size = 16 }) then open_browse(g, j) end
@@ -3736,7 +3962,7 @@ return {
 		if Gui_Back() then go_back() end
 		if pick or ask_text then
 			Gui_Hints({ { "A", "Select" }, { "B", (pick and pick.step ~= "game") and "Back" or "Cancel" } })
-		elseif mod_page or game_page or browse then
+		elseif mod_page or game_page or browse or (tab == P.SITES_TAB and P.site_open) then
 			Gui_Hints({ { "A", "Select" }, { "LB / RB", "Tabs" }, { "B", "Back" } })
 		else
 			Gui_Hints({ { "A", "Open" }, { "LB / RB", "Tabs" }, { "B", "Close" } })
