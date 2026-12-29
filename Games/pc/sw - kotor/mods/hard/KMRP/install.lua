@@ -110,7 +110,6 @@ return {
 			"versions, not the Microsoft Store one. Remove is KMRP's Restore Original.",
 	},
 	homepage = "https://deadlystream.com/files/file/3096-kmrp-kotor-modern-restoration-patch/",
-	image = "https://raw.githubusercontent.com/RayesDiyab/KMRP-KOTOR-Modern-Restoration-Patch/master/releases/v1.6.0/press-kit/01-cover.png",
 	github = REPO,
 	asset = "^KMRP%-Windows%-.+%.exe$",
 	size = 68095488, -- KMRP-Windows-1.6.1.exe
