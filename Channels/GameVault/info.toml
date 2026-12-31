@@ -1,0 +1,5 @@
+name = "Game Vault"
+description = "Point it at the folders on your computer where your games and ROMs are. Copy them to Saber's library or to a drive, or play them right where they are."
+author = "Saber"
+version = "0.3"
+background = "bkg.glsl"

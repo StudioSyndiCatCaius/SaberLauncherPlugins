@@ -4,7 +4,7 @@
 -- (EXT_EMU_DEFAULT looks for eden.exe among the installed apps) and play with eden.exe -f -g "<rom>".
 -- Not portable mode: keys, firmware, NAND, saves and settings stay in %APPDATA%\eden and survive
 -- Remove. Eden needs the player's own prod.keys (and firmware for some games): put them in a USB
--- drive's "bios" folder and use Saber's Install BIOS card (see apply_keys / apply_firmware).
+-- drive's "_Saber_/bios" folder and use Saber's Install BIOS card (see apply_keys / apply_firmware).
 -- Fields are plain strings on purpose: the store reads them from the text before running the file.
 --
 -- Besides that it is Saber's app script for Eden; it only edits Eden's own config:
@@ -298,7 +298,7 @@ local function apply_content(ctx)
 end
 
 -- ---------------------------------------------------------------------------
--- Keys and firmware: the player's own, put in a USB drive's "bios" folder and installed with Saber's
+-- Keys and firmware: the player's own, put in a USB drive's "_Saber_/bios" folder and installed with Saber's
 -- Install BIOS card into APP\libretro\system\switch\keys (prod.keys, title.keys) and \firmware (the
 -- .nca files of one firmware dump). Handed to Eden before each start: the keys are copied into
 -- <eden data>\keys, the firmware folder is linked in as Eden's system NAND contents
@@ -443,7 +443,7 @@ local function this_run_log()
     return head
 end
 
-local KEYS_HINT = "Put prod.keys and title.keys dumped from your own Switch in a USB drive's bios folder and "
+local KEYS_HINT = "Put prod.keys and title.keys dumped from your own Switch in a USB drive's _Saber_/bios folder and "
     .. "use Install BIOS. They must come from a Switch at least as up to date as the game."
 
 -- Eden's loader message (a Loader::ResultStatus text) in plainer words, with what to do about it.
@@ -478,7 +478,7 @@ local function dialog_failure(windows)
     for _, t in ipairs(windows or {}) do
         if t == "Game Requires Firmware" then
             return "This game needs Switch firmware, and Eden has none. Dump the firmware from your own "
-                .. "Switch, put its .nca files in a USB drive's bios folder and use Install BIOS."
+                .. "Switch, put its .nca files in a USB drive's _Saber_/bios folder and use Install BIOS."
         elseif t == "Derivation Components Missing" then
             return "Eden's keys are incomplete: it can't decrypt games with them. " .. KEYS_HINT
         elseif t == "Firmware Corrupted" then
@@ -582,7 +582,7 @@ return {
             or why:find("closed with an error", 1, true) or why:find("crashed", 1, true))
         if vague and not why:lower():find("firmware") and no_firmware() then
             why = why .. " Eden has no Switch firmware installed, which games like Mario Kart 8 Deluxe need to get "
-                .. "past their opening: put your firmware's .nca files in a USB drive's bios folder and use Install BIOS."
+                .. "past their opening: put your firmware's .nca files in a USB drive's _Saber_/bios folder and use Install BIOS."
         end
         return why
     end,

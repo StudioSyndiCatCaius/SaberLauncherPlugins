@@ -19,7 +19,7 @@
 -- (APP\emulators.ini xbox.exe=) keeps whichever config it already uses. xemu rewrites the file when
 -- it exits, so everything is written before it starts.
 --
--- BIOS files: the player's own, put in a USB drive's "bios" folder and installed with Saber's Install
+-- BIOS files: the player's own, put in a USB drive's "_Saber_/bios" folder and installed with Saber's Install
 -- BIOS card into APP\libretro\system\xbox (mcpx_1.0.bin, Complex_4627.bin, xbox_hdd.qcow2). xemu uses
 -- that HDD image in place (saves live in it; the BIOS card never replaces an existing one). With no
 -- HDD at all, xemu's own copyright-free blank image is downloaded there (Online Mode). A file the
@@ -88,7 +88,7 @@ local HDD_URL = "https://github.com/xemu-project/xemu-hdd-image/releases/downloa
 -- xemu's blank HDD image (68 KB zip) into SYS. Waits up to 3 s: preconfig runs before xemu starts.
 local function download_hdd()
     if not Online() then
-        print("xemu: no HDD image, and Online Mode is off (put xbox_hdd.qcow2 in a drive's bios folder)")
+        print("xemu: no HDD image, and Online Mode is off (put xbox_hdd.qcow2 in a drive's _Saber_/bios folder)")
         return nil
     end
     Make_Dir(SYS)
@@ -271,7 +271,7 @@ return {
         apply_guide()
         if ctx.rom then
             local m = missing()
-            if m then print("xemu: missing " .. m .. ": put it in a drive's bios folder and use Install BIOS") end
+            if m then print("xemu: missing " .. m .. ": put it in a drive's _Saber_/bios folder and use Install BIOS") end
         end
     end,
 
@@ -303,7 +303,7 @@ return {
         }
         if m then
             rows[#rows + 1] = { name = "Missing: " .. m, Do = function()
-                return "Put your Xbox BIOS files in a USB drive's bios folder, then play its Install BIOS card"
+                return "Put your Xbox BIOS files in a USB drive's _Saber_/bios folder, then play its Install BIOS card"
             end }
         end
         return rows

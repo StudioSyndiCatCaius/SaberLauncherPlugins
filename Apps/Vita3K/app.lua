@@ -23,7 +23,7 @@
 -- SDL window, fullscreen or not, validation layer on or off) while OpenGL ran the same game.
 --
 -- Firmware: the player's own PSVUPDAT.PUP (system firmware) and PSP2UPDAT.PUP (font package), put in a
--- USB drive's "bios" folder and installed with Saber's Install BIOS card into APP\libretro\system\vita.
+-- USB drive's "_Saber_/bios" folder and installed with Saber's Install BIOS card into APP\libretro\system\vita.
 -- Vita3K installs them into its storage with Vita3K Settings > Install Firmware. Many games boot
 -- without it; some need it (system fonts, LLE modules).
 
@@ -161,7 +161,7 @@ local function install_firmware(list)
         if Exists(SYS .. "\\" .. p.file) then todo[#todo + 1] = p end
     end
     if #todo == 0 then
-        return "Put PSVUPDAT.PUP / PSP2UPDAT.PUP in a USB drive's bios folder, then play its Install BIOS card"
+        return "Put PSVUPDAT.PUP / PSP2UPDAT.PUP in a USB drive's _Saber_/bios folder, then play its Install BIOS card"
     end
     local i, id, failed = 0, nil, {}
     local function start_next()

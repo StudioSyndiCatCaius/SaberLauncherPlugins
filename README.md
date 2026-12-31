@@ -1,7 +1,8 @@
 # Saber Launcher Plugins
 
-Extra plugins and apps for Saber Launcher. Add this repo to `plugins/pluginrepos.txt` to install
-them from Saber in Online Mode: PLUGINS > Y (GET PLUGINS) and APPS > Y (GET APPS).
+Extra plugins, apps and channels for Saber Launcher. Add this repo to `plugins/pluginrepos.txt` to install
+them from Saber in Online Mode: PLUGINS > Y (GET PLUGINS), APPS > Y (GET APPS) and
+CHANNELS > Y (GET CHANNELS).
 
 - `Plugins/<name>/plugin.lua` (optional `icon.png`): one plugin. You can also copy the folder into `APP/plugins/`.
 - `Apps/<name>/app.lua`: one app. Saber downloads it, unpacks it into `APP/apps/<name>/` and adds the APPS card
@@ -37,10 +38,10 @@ Saber reports that the app isn't installed on this PC.
 | App | What it does |
 |---|---|
 | **Cemu** | Wii U emulator 2.6 (official zip). Normal game-list window; no controller-first UI. |
-| **Xenia** | Xenia Canary (Xbox 360), pinned build `02d2cb5`. Opens games via File > Open; no controller-first UI. |
-| **Xemu** | xemu 0.8.140 (original Xbox, official zip). Saber's Xbox games (`.iso` / `.xiso` XISO images) use it right after install: fullscreen, BIOS / HDD set up, Guide left to Saber's Home, per-game quicksave in the Home menu. Needs your own `mcpx_1.0.bin` and `Complex_4627.bin`: put them in a USB drive's `bios` folder and use Saber's Install BIOS card (a blank HDD image is downloaded if you have none). |
-| **Eden** | Eden 0.2.1 (Nintendo Switch, official zip). Saber's Switch games use it right after install: fullscreen, controller set up, mods from the Mods menu, updates / DLC kept beside the game. Needs your own `prod.keys` (and firmware for some games): put them in a USB drive's `bios` folder and use Saber's Install BIOS card. |
-| **Vita3K** | Vita3K continuous build (PS Vita, official Windows zip). Saber's PS Vita games (NoNpDrm `.vpk` / `.zip` dumps, or the same files in a folder) use it right after install: each game is installed into Vita3K on first play, then boots by title ID in a bare fullscreen window. Saves and installed games are kept in Saber's savedata. Firmware is optional for many games: put your own `PSVUPDAT.PUP` / `PSP2UPDAT.PUP` in a USB drive's `bios` folder, use Saber's Install BIOS card, then Vita3K Settings > Install Firmware. |
+| **Xenia** | Xenia Canary (Xbox 360), pinned build `02d2cb5`. Saber's Xbox 360 games (`.iso` images, extracted folders, Arcade / Games on Demand packages) use it right after install, fullscreen. On its own it opens games via File > Open; no controller-first UI. |
+| **Xemu** | xemu 0.8.140 (original Xbox, official zip). Saber's Xbox games (`.iso` / `.xiso` XISO images) use it right after install: fullscreen, BIOS / HDD set up, Guide left to Saber's Home, per-game quicksave in the Home menu. Needs your own `mcpx_1.0.bin` and `Complex_4627.bin`: put them in a USB drive's `_Saber_/bios` folder and use Saber's Install BIOS card (a blank HDD image is downloaded if you have none). |
+| **Eden** | Eden 0.2.1 (Nintendo Switch, official zip). Saber's Switch games use it right after install: fullscreen, controller set up, mods from the Mods menu, updates / DLC kept beside the game. Needs your own `prod.keys` (and firmware for some games): put them in a USB drive's `_Saber_/bios` folder and use Saber's Install BIOS card. |
+| **Vita3K** | Vita3K continuous build (PS Vita, official Windows zip). Saber's PS Vita games (NoNpDrm `.vpk` / `.zip` dumps, or the same files in a folder) use it right after install: each game is installed into Vita3K on first play, then boots by title ID in a bare fullscreen window. Saves and installed games are kept in Saber's savedata. Firmware is optional for many games: put your own `PSVUPDAT.PUP` / `PSP2UPDAT.PUP` in a USB drive's `_Saber_/bios` folder, use Saber's Install BIOS card, then Vita3K Settings > Install Firmware. |
 | **Steam** | Links your installed Steam (registry / Program Files), opening with `-gamepadui`. Nothing is downloaded. |
 | **RecompLauncher** | RecompLauncher 0.95 beta 1 ([elripalda/RecompLauncher](https://github.com/elripalda/RecompLauncher)): installs, updates and starts recompiled / decompiled PC ports of console games. Links an existing install, or runs its installer silently; opens in Big Picture mode (`--bigpicture`). |
 
@@ -62,10 +63,10 @@ setup for it and its mods. Saber mirrors the small text files at the top of each
 
 ## Styles (Saber Styler)
 
-The **Saber Styler** channel (`Channels/SaberStyler`, install it from the Channel Shop) downloads, previews
+The **Saber Styler** channel (`Channels/SaberStyler`, install it from CHANNELS > GET CHANNELS) downloads, previews
 and applies looks for Saber. Its catalog is `Channels/SaberStyler/styles/` (other repos with the same folder
-can be added to the channel's `sources.txt`). The channel's `info.toml` has `shop_exclude = "styles"`, so the
-Channel Shop installs the channel without it; the Styler downloads each item on demand.
+can be added to the channel's `sources.txt`). The channel's `info.toml` has `shop_exclude = "styles"`, so
+GET CHANNELS installs the channel without it; the Styler downloads each item on demand.
 
 - `styles/themes/<Name>/`: a UI shader theme (the same files as Saber's `themes/<name>/`, see Saber's
   `themes/README.md`), installed into Saber's `themes/`. Optional `info.toml` (`name`, `description`,
@@ -77,7 +78,7 @@ Updates are detected from the files themselves (git blob shas), so you don't nee
 wallpapers and music already on the PC that the Styler didn't install are never overwritten or removed.
 
 Any channel can use `shop_exclude = "folder, other/folder"` in its `info.toml` to keep sub-folders out of the
-Channel Shop install.
+GET CHANNELS install.
 
-A channel with `private = true` in its `info.toml` isn't listed in the Channel Shop and can't be installed
+A channel with `private = true` in its `info.toml` isn't listed in GET CHANNELS and can't be installed
 from it (use it for work in progress).
